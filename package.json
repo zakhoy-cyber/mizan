@@ -1,0 +1,71 @@
+{
+  "name": "mizan",
+  "productName": "Mizan",
+  "version": "1.0.0",
+  "description": "Mizan - income and expenses manager",
+  "author": "Tavrio Studio",
+  "homepage": "https://tavriostudio.com/",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "electron/main.js",
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "start": "npm run build:ui && electron .",
+    "dist": "npm run build:ui && electron-builder --win nsis --x64",
+    "test": "node scripts/test-calc.mjs"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "@fontsource-variable/vazirmatn": "^5.3.0",
+    "@tabler/icons-webfont": "^3.53.0",
+    "electron": "^33.4.11",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.28.2",
+    "resedit": "^3.1.1"
+  },
+  "build": {
+    "appId": "com.tavriostudio.mizan",
+    "productName": "Mizan",
+    "copyright": "© 2026 Tavrio Studio",
+    "files": [
+      "electron/**",
+      "dist/**",
+      "assets/icon.ico",
+      "assets/icon.png",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Mizan",
+      "artifactName": "Mizan-Setup-${version}.${ext}",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "deleteAppDataOnUninstall": false
+    },
+    "afterPack": "scripts/after-pack.cjs",
+    "portable": {
+      "artifactName": "Mizan-Portable-${version}.${ext}"
+    }
+  }
+}
