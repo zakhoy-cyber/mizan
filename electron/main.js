@@ -9,6 +9,39 @@ const backupDir = () => path.join(dataDir(), 'backups');
 
 let win = null;
 
+// ---------- startup log and safe mode ----------
+// A small log in the data folder, so a start-up problem can be diagnosed.
+const logFile = () => path.join(dataDir(), 'startup.log');
+function log(...parts) {
+  try {
+    fs.mkdirSync(dataDir(), { recursive: true });
+    fs.appendFileSync(logFile(), `${new Date().toISOString()} ${parts.map((x) => (x instanceof Error ? x.stack : String(x))).join(' ')}\n`);
+  } catch { /* logging must never stop the program */ }
+}
+function trimLog() {
+  try { const t = fs.readFileSync(logFile(), 'utf8'); if (t.length > 200000) fs.writeFileSync(logFile(), t.slice(-60000)); } catch { /* no log yet */ }
+}
+// If the previous start never reached a visible window, start without graphics
+// acceleration this time: a faulty graphics driver is the usual cause.
+const startFlag = () => path.join(dataDir(), 'starting.flag');
+const gotLock = app.requestSingleInstanceLock();
+let safeMode = false;
+if (gotLock) {
+  try {
+    trimLog();
+    safeMode = fs.existsSync(startFlag()) || process.argv.includes('--safe');
+    if (safeMode) app.disableHardwareAcceleration();
+    fs.mkdirSync(dataDir(), { recursive: true });
+    fs.writeFileSync(startFlag(), String(Date.now()));
+  } catch (err) { log('flag error', err); }
+}
+log('--- start', app.getVersion(), process.platform, process.getSystemVersion(), safeMode ? 'SAFE-MODE' : '', gotLock ? '' : 'ALREADY-RUNNING');
+process.on('uncaughtException', (err) => {
+  log('uncaughtException', err);
+  try { dialog.showErrorBox('Mizan', String(err && err.stack || err)); } catch { /* no dialog available */ }
+});
+process.on('unhandledRejection', (err) => log('unhandledRejection', err));
+
 // ---------- storage ----------
 function readData() {
   for (const f of [dataFile(), dataFile() + '.bak']) {
@@ -52,8 +85,21 @@ function createWindow() {
     titleBarOverlay: { color: '#071238', symbolColor: '#FFFFFF', height: 40 },
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
-  win.once('ready-to-show', () => win.show());
-  win.loadFile(path.join(DIST, 'index.html'));
+  // Show the window as soon as it is ready, and in any case shortly after:
+  // it must never stay hidden.
+  const reveal = (why) => {
+    if (!win || win.isDestroyed()) return;
+    if (!win.isVisible()) { log('show window:', why); win.show(); }
+    try { fs.unlinkSync(startFlag()); } catch { /* already removed */ }
+  };
+  win.once('ready-to-show', () => reveal('ready-to-show'));
+  win.webContents.once('did-finish-load', () => { log('page loaded'); setTimeout(() => reveal('did-finish-load'), 300); });
+  setTimeout(() => reveal('timeout'), 4000);
+  win.webContents.on('did-fail-load', (_e, code, desc, url) => { log('did-fail-load', code, desc, url); reveal('load failed'); });
+  win.webContents.on('render-process-gone', (_e, d) => log('render-process-gone', d.reason, d.exitCode));
+  win.webContents.on('preload-error', (_e, p, err) => log('preload-error', p, err));
+  win.webContents.on('console-message', (_e, level, message, line, source) => { if (level >= 2) log('page', message, source, line); });
+  win.loadFile(path.join(DIST, 'index.html')).catch((err) => log('loadFile', err));
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.on('closed', () => { win = null; });
@@ -152,15 +198,18 @@ function registerIpc() {
 }
 
 // ---------- start ----------
-if (!app.requestSingleInstanceLock()) app.quit();
+if (!gotLock) app.quit();
 else {
-  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); } });
+  app.on('child-process-gone', (_e, d) => log('child-process-gone', d.type, d.reason, d.exitCode));
   app.whenReady().then(() => {
+    log('ready');
     Menu.setApplicationMenu(null);
     if (process.platform === 'win32') app.setAppUserModelId('com.tavriostudio.mizan');
     registerIpc();
     setupUpdater();
     createWindow();
+    log('window created');
     // Used by the build check: writes a sample PDF and exits.
     if (process.env.MIZAN_SELFTEST) selfTest();
   });
