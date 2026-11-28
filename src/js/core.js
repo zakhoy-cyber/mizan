@@ -1,22 +1,44 @@
 // Data model, storage adapter and calculations. No DOM code here, so the
 // same file can be reused by a future phone version.
+//
+// Model (schema 2):
+//   types       income types                       {id, name, color}
+//   categories  categories inside one income type  {id, typeId, name}
+//   items       expense items, one shared list     {id, name}
+//   people      names for the "by" field           {id, name}
+//   incomes     {id, amount, typeId, categoryId?, personId?, date, details}
+//   expenses    {id, kind:'type'|'general', typeId?, itemId?, amount, personId?, date, details}
+// An expense of kind 'type' is charged to a whole income type; 'general' belongs to no type.
 
-export const SCHEMA = 1;
+export const SCHEMA = 2;
 export const COLORS = ['#2F55C8', '#0B8A6B', '#C8372D', '#E5A520', '#7A4FD0', '#0E7C86', '#D4577E', '#5A6B8C', '#A6591A', '#3F8F2F'];
 
 export function emptyData() {
   return {
     app: 'mizan', schema: SCHEMA,
-    settings: { lang: 'ar', splash: true, pw: null },
-    categories: [], people: [], incomes: [], expenses: [],
+    settings: { lang: 'ar', splash: true, pw: null, sound: true, volume: 0.5 },
+    types: [], categories: [], items: [], people: [], incomes: [], expenses: [],
   };
 }
 
+// Accepts saved data of any earlier schema and returns it in the current one, or null if it is not Mizan data.
 export function normalize(d) {
   const base = emptyData();
   if (!d || typeof d !== 'object' || d.app !== 'mizan') return null;
-  const out = { ...base, ...d, settings: { ...base.settings, ...(d.settings || {}) } };
-  for (const k of ['categories', 'people', 'incomes', 'expenses']) if (!Array.isArray(out[k])) out[k] = [];
+  let out = { ...base, ...d, settings: { ...base.settings, ...(d.settings || {}) } };
+  if ((d.schema || 1) < 2) {
+    // Schema 1 had a single level called "categories": they become income types.
+    out.types = (Array.isArray(d.categories) ? d.categories : []).map((c) => ({ id: c.id, name: c.name, color: c.color }));
+    out.categories = [];
+    out.items = [];
+    out.incomes = (Array.isArray(d.incomes) ? d.incomes : []).map((x) => ({ ...x, typeId: x.categoryId || '', categoryId: '' }));
+    out.expenses = (Array.isArray(d.expenses) ? d.expenses : []).map((x) => {
+      const { incomeId, categoryId, ...rest } = x;
+      return { ...rest, kind: x.kind === 'private' ? 'general' : 'type', typeId: x.kind === 'private' ? '' : (categoryId || ''), itemId: '' };
+    });
+  }
+  out.schema = SCHEMA;
+  for (const k of ['types', 'categories', 'items', 'people', 'incomes', 'expenses']) if (!Array.isArray(out[k])) out[k] = [];
   return out;
 }
 
@@ -76,71 +98,97 @@ export function parseAmount(s) {
 }
 
 // ---------- queries ----------
+const byNewest = (a, b) => (b.date + (b.createdAt || '')).localeCompare(a.date + (a.createdAt || ''));
+
 export function filterIncomes(data, range, f = {}) {
   const q = (f.q || '').trim().toLowerCase();
   return data.incomes.filter((x) => inRange(x.date, range)
+    && (!f.typeId || x.typeId === f.typeId)
     && (!f.categoryId || x.categoryId === f.categoryId)
     && (!f.personId || x.personId === f.personId)
-    && (!q || (x.details || '').toLowerCase().includes(q)))
-    .sort((a, b) => (b.date + (b.createdAt || '')).localeCompare(a.date + (a.createdAt || '')));
+    && (!q || (x.details || '').toLowerCase().includes(q))).sort(byNewest);
 }
 
 export function filterExpenses(data, range, f = {}) {
   const q = (f.q || '').trim().toLowerCase();
   return data.expenses.filter((x) => inRange(x.date, range)
     && (!f.kind || x.kind === f.kind)
-    && (!f.categoryId || (x.kind === 'category' && x.categoryId === f.categoryId))
+    && (!f.typeId || (x.kind === 'type' && x.typeId === f.typeId))
+    && (!f.itemId || x.itemId === f.itemId)
     && (!f.personId || x.personId === f.personId)
-    && (!q || (x.details || '').toLowerCase().includes(q)))
-    .sort((a, b) => (b.date + (b.createdAt || '')).localeCompare(a.date + (a.createdAt || '')));
+    && (!q || (x.details || '').toLowerCase().includes(q))).sort(byNewest);
 }
 
 const sum = (arr) => arr.reduce((s, x) => s + (x.amount || 0), 0);
 
-// Full summary for a period, optionally narrowed to one category and/or person.
-// When a category is chosen, private expenses are left out (they belong to no category).
+// Full summary for a period. Optional filter: {typeId, categoryId, personId}.
+// - With a type chosen, general expenses are left out (they belong to no type).
+// - With a category chosen, all expenses are left out (expenses belong to the whole type).
 export function summarize(data, range, f = {}) {
   const incomes = filterIncomes(data, range, f);
-  let expenses = filterExpenses(data, range, f);
-  const catExp = expenses.filter((x) => x.kind === 'category');
-  const privExp = expenses.filter((x) => x.kind === 'private');
+  const expenses = f.categoryId ? [] : filterExpenses(data, range, { typeId: f.typeId, personId: f.personId });
+  const typeExp = expenses.filter((x) => x.kind === 'type');
+  const genExp = expenses.filter((x) => x.kind === 'general');
+  const itemName = (id) => (data.items.find((i) => i.id === id) || {}).name || null;
 
-  const byCategory = data.categories.map((c) => {
-    const inc = incomes.filter((x) => x.categoryId === c.id);
-    const exp = catExp.filter((x) => x.categoryId === c.id);
+  const groupItems = (list) => {
+    const m = new Map();
+    for (const x of list) {
+      const k = itemName(x.itemId) ? x.itemId : '';
+      const g = m.get(k) || { id: k, name: itemName(k), amount: 0, n: 0 };
+      g.amount += x.amount; g.n += 1; m.set(k, g);
+    }
+    return [...m.values()].sort((a, b) => b.amount - a.amount);
+  };
+
+  const byType = data.types.filter((tp) => !f.typeId || tp.id === f.typeId).map((tp) => {
+    const inc = incomes.filter((x) => x.typeId === tp.id);
+    const exp = typeExp.filter((x) => x.typeId === tp.id);
+    const known = new Set();
+    const cats = data.categories.filter((c) => c.typeId === tp.id && (!f.categoryId || c.id === f.categoryId)).map((c) => {
+      known.add(c.id);
+      const l = inc.filter((x) => x.categoryId === c.id);
+      return { id: c.id, name: c.name, income: sum(l), n: l.length };
+    });
+    const rest = inc.filter((x) => !known.has(x.categoryId));
+    if (rest.length) cats.push({ id: '', name: null, income: sum(rest), n: rest.length });
     const income = sum(inc), expense = sum(exp);
-    return { id: c.id, name: c.name, color: c.color, income, expense, net: income - expense, nInc: inc.length, nExp: exp.length };
-  }).filter((r) => (!f.categoryId || r.id === f.categoryId));
+    return { id: tp.id, name: tp.name, color: tp.color, income, expense, net: income - expense, nInc: inc.length, nExp: exp.length, cats, items: groupItems(exp) };
+  });
 
-  const byPerson = data.people.map((p) => {
+  const byItem = groupItems(expenses).map((g) => {
+    const own = expenses.filter((x) => (itemName(x.itemId) ? x.itemId : '') === g.id);
+    return { ...g, type: sum(own.filter((x) => x.kind === 'type')), general: sum(own.filter((x) => x.kind === 'general')) };
+  });
+
+  const byPerson = data.people.filter((p) => !f.personId || p.id === f.personId).map((p) => {
     const inc = incomes.filter((x) => x.personId === p.id);
     const exp = expenses.filter((x) => x.personId === p.id);
     return { id: p.id, name: p.name, income: sum(inc), expense: sum(exp), nInc: inc.length, nExp: exp.length };
-  }).filter((r) => (!f.personId || r.id === f.personId));
+  });
 
-  const totalIncome = sum(incomes), catExpenses = sum(catExp), privExpenses = sum(privExp);
+  const totalIncome = sum(incomes), typeExpenses = sum(typeExp), generalExpenses = sum(genExp);
   return {
-    incomes, expenses, catExp, privExp, byCategory, byPerson,
-    totalIncome, catExpenses, privExpenses,
-    totalExpenses: catExpenses + privExpenses,
-    net: totalIncome - catExpenses - privExpenses,
+    incomes, expenses, typeExp, genExp, byType, byItem, byPerson, generalItems: groupItems(genExp),
+    totalIncome, typeExpenses, generalExpenses,
+    totalExpenses: typeExpenses + generalExpenses,
+    net: totalIncome - typeExpenses - generalExpenses,
   };
 }
 
-// Time buckets for the chart. Returns {unit, buckets:[{key,label,income,expense}]}.
+// Time buckets for the chart. Returns {unit, buckets:[{key,income,expense}]}.
 export function series(data, range, s) {
   const all = [...s.incomes, ...s.expenses];
   if (!all.length) return { unit: 'none', buckets: [] };
-  let from = range ? range.from : all.reduce((m, x) => (x.date < m ? x.date : m), all[0].date);
-  let to = range ? range.to : all.reduce((m, x) => (x.date > m ? x.date : m), all[0].date);
-  if (!range || from < '1900') { from = all.reduce((m, x) => (x.date < m ? x.date : m), all[0].date); }
-  if (!range || to > '9000') { to = all.reduce((m, x) => (x.date > m ? x.date : m), all[0].date); }
+  const minD = all.reduce((m, x) => (x.date < m ? x.date : m), all[0].date);
+  const maxD = all.reduce((m, x) => (x.date > m ? x.date : m), all[0].date);
+  const from = range && range.from >= '1900' ? range.from : minD;
+  const to = range && range.to <= '9000' ? range.to : maxD;
   const days = Math.round((parse(to) - parse(from)) / 864e5) + 1;
   const months = (Number(to.slice(0, 4)) - Number(from.slice(0, 4))) * 12 + Number(to.slice(5, 7)) - Number(from.slice(5, 7)) + 1;
   let unit = 'day';
   if (days > 62) unit = 'month';
   if (months > 36) unit = 'year';
-  if (days === 1) unit = 'day';
   const keyOf = (d) => (unit === 'day' ? d : unit === 'month' ? d.slice(0, 7) : d.slice(0, 4));
   const buckets = [];
   const idx = {};

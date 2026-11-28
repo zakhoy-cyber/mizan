@@ -1,20 +1,22 @@
 import { api } from './api.js';
-import { t, setLang, lang, dir, LANGS, monthName } from './i18n.js';
+import { t, setLang, dir, LANGS, monthName } from './i18n.js';
 import {
   emptyData, normalize, uid, todayStr, fmt, fmtDate, parseAmount, defaultPeriod, periodRange, shiftPeriod,
   filterIncomes, filterExpenses, summarize, series, makePassword, checkPassword, COLORS,
 } from './core.js';
-import { buildReport, periodLabel, balanceBars, esc, ic, money } from './report.js';
+import { buildReport, periodLabel, balanceBars, esc, ic, money, GENERAL_COLOR } from './report.js';
+import { play, setSound } from './sound.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
+const dash = '<span class="muted">—</span>';
 
 const S = {
   data: emptyData(),
   view: 'dashboard',
   period: defaultPeriod(),
-  fInc: { q: '', categoryId: '', personId: '' },
-  fExp: { q: '', kind: '', categoryId: '', personId: '' },
-  rep: { categoryId: '', personId: '', sec: { summary: true, byCategory: true, byPerson: true, incomes: true, expenses: true } },
+  fInc: { q: '', typeId: '', categoryId: '', personId: '' },
+  fExp: { q: '', kind: '', typeId: '', itemId: '', personId: '' },
+  rep: { typeId: '', categoryId: '', personId: '', sec: { summary: true, byType: true, byItem: true, byPerson: true, incomes: true, expenses: true } },
   upd: { state: 'idle', version: '', percent: 0, dismissed: false, manual: false },
   version: '',
 };
@@ -25,8 +27,11 @@ function persist() {
   saveTimer = setTimeout(() => api.save(S.data), 120);
 }
 
-const cat = (id) => S.data.categories.find((c) => c.id === id);
+const typeOf = (id) => S.data.types.find((c) => c.id === id);
+const catOf = (id) => S.data.categories.find((c) => c.id === id);
+const itemOf = (id) => S.data.items.find((c) => c.id === id);
 const per = (id) => S.data.people.find((p) => p.id === id);
+const catsOf = (typeId) => S.data.categories.filter((c) => c.typeId === typeId);
 const range = () => periodRange(S.period);
 
 // ============ shell ============
@@ -34,7 +39,8 @@ const NAV = [
   ['dashboard', 'navDashboard', 'layout-dashboard'],
   ['incomes', 'navIncomes', 'arrow-down-left'],
   ['expenses', 'navExpenses', 'arrow-up-right'],
-  ['categories', 'navCategories', 'category'],
+  ['types', 'navTypes', 'category'],
+  ['items', 'navItems', 'list-details'],
   ['people', 'navPeople', 'users'],
   ['reports', 'navReports', 'file-analytics'],
   ['settings', 'navSettings', 'settings'],
@@ -43,6 +49,7 @@ const NAV = [
 
 function renderShell() {
   setLang(S.data.settings.lang);
+  setSound(S.data.settings.sound, S.data.settings.volume);
   document.title = `${t('appName')} — ${t('tagline')}`;
   $('#tb-name').textContent = t('appName');
   $('#tb-tag').textContent = t('tagline');
@@ -57,12 +64,14 @@ function go(view) {
   S.view = view;
   document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('on', b.dataset.v === view));
   renderView();
+  const v = $('#view');
+  v.classList.remove('enter'); void v.offsetWidth; v.classList.add('enter');
   $('#main').scrollTop = 0;
 }
 
 function renderView() {
-  const views = { dashboard: vDashboard, incomes: vIncomes, expenses: vExpenses, categories: vCategories, people: vPeople, reports: vReports, settings: vSettings, about: vAbout };
-  $('#view').innerHTML = views[S.view]();
+  const views = { dashboard: vDashboard, incomes: vIncomes, expenses: vExpenses, types: vTypes, items: vItems, people: vPeople, reports: vReports, settings: vSettings, about: vAbout };
+  $('#view').innerHTML = (views[S.view] || vDashboard)();
   if (S.view === 'reports') fitPaper();
 }
 
@@ -97,11 +106,10 @@ function periodCtl() {
 function vDashboard() {
   const s = summarize(S.data, range());
   const hasAny = s.incomes.length || s.expenses.length;
-  const netCls = s.net < 0 ? ' neg' : '';
   const hero = `<section class="hero">
     <div class="hero-net">
       <div class="hero-l">${t('netProfit')}</div>
-      <div class="hero-v${netCls}">${money(s.net)}</div>
+      <div class="hero-v${s.net < 0 ? ' neg' : ''}">${money(s.net)}</div>
       <div class="hero-sub">${esc(periodLabel(S.period))}</div>
     </div>
     <div class="hero-bal">${balanceBars(s)}</div>
@@ -109,18 +117,24 @@ function vDashboard() {
 
   const tiles = `<section class="tiles">
     ${tile('k-inc', 'arrow-down-left', t('totalIncome'), s.totalIncome, s.incomes.length)}
-    ${tile('k-exp', 'arrow-up-right', t('catExpenses'), s.catExpenses, s.catExp.length)}
-    ${tile('k-priv', 'wallet', t('privExpenses'), s.privExpenses, s.privExp.length)}
+    ${tile('k-exp', 'arrow-up-right', t('typeExpenses'), s.typeExpenses, s.typeExp.length)}
+    ${tile('k-priv', 'wallet', t('generalExpenses'), s.generalExpenses, s.genExp.length)}
   </section>`;
 
-  const maxInc = Math.max(1, ...s.byCategory.map((r) => r.income));
-  const rows = s.byCategory.filter((r) => r.income || r.expense);
-  const catCard = `<section class="card">
-    <div class="card-h"><h2>${ic('category')} ${t('byCategory')}</h2></div>
-    ${rows.length || s.privExpenses ? `<table class="tbl"><thead><tr><th>${t('category')}</th><th class="n">${t('incomes')}</th><th class="n">${t('expenses')}</th><th class="n">${t('net')}</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr><td><div class="cat-cell"><i class="dot" style="background:${esc(r.color)}"></i><span>${esc(r.name)}</span></div><div class="mini-track"><span style="width:${(r.income / maxInc * 100).toFixed(1)}%;background:${esc(r.color)}"></span></div></td><td class="n">${money(r.income)}</td><td class="n">${money(r.expense)}</td><td class="n b${r.net < 0 ? ' neg' : ''}">${money(r.net)}</td></tr>`).join('')}
-      ${s.privExpenses ? `<tr><td><div class="cat-cell"><i class="dot" style="background:#8A93AE"></i><span>${t('privateRow')}</span></div></td><td class="n muted">—</td><td class="n">${money(s.privExpenses)}</td><td class="n b neg">${money(-s.privExpenses)}</td></tr>` : ''}
-      </tbody><tfoot><tr><td>${t('total')}</td><td class="n">${money(s.totalIncome)}</td><td class="n">${money(s.totalExpenses)}</td><td class="n${s.net < 0 ? ' neg' : ''}">${money(s.net)}</td></tr></tfoot></table>` : emptyBox('chart-bar', t('noData'))}
+  const rows = s.byType.filter((r) => r.income || r.expense);
+  const maxInc = Math.max(1, ...rows.map((r) => r.income));
+  const detail = (cats, items) => `<div class="tdetail">
+      <div><h3>${ic('arrow-down-left')} ${t('incomeByCategory')}</h3>${cats.filter((c) => c.income).map((c) => `<div class="drow"><span>${esc(c.name ?? t('noCategory'))}</span><b>${money(c.income)}</b></div>`).join('') || `<p class="muted small">${t('noData')}</p>`}</div>
+      <div><h3>${ic('arrow-up-right')} ${t('byItem')}</h3>${items.map((i) => `<div class="drow"><span>${esc(i.name ?? t('noItem'))}</span><b>${money(i.amount)}</b></div>`).join('') || `<p class="muted small">${t('noData')}</p>`}</div>
+    </div>`;
+  const typeCard = `<section class="card">
+    <div class="card-h"><h2>${ic('category')} ${t('byType')}</h2>${rows.length ? `<span class="hint">${t('openDetails')}</span>` : ''}</div>
+    ${rows.length || s.generalExpenses ? `<div class="tree">
+      <div class="trow thead"><span>${t('incomeType')}</span><span class="n">${t('incomes')}</span><span class="n">${t('expenses')}</span><span class="n">${t('remaining')}</span><span></span></div>
+      ${rows.map((r) => `<details class="tnode"><summary class="trow"><span><span class="cat-cell"><i class="dot" style="background:${esc(r.color)}"></i><span class="b">${esc(r.name)}</span></span><span class="mini-track"><span style="width:${(r.income / maxInc * 100).toFixed(1)}%;background:${esc(r.color)}"></span></span></span><span class="n">${money(r.income)}</span><span class="n">${money(r.expense)}</span><span class="n b${r.net < 0 ? ' neg' : ''}">${money(r.net)}</span><span class="chev">${ic('chevron-down')}</span></summary>${detail(r.cats, r.items)}</details>`).join('')}
+      ${s.generalExpenses ? `<details class="tnode"><summary class="trow"><span class="cat-cell"><i class="dot" style="background:${GENERAL_COLOR}"></i><span class="b">${t('generalExpenses')}</span></span><span class="n">${dash}</span><span class="n">${money(s.generalExpenses)}</span><span class="n b neg">${money(-s.generalExpenses)}</span><span class="chev">${ic('chevron-down')}</span></summary><div class="tdetail one"><div><h3>${ic('arrow-up-right')} ${t('byItem')}</h3>${s.generalItems.map((i) => `<div class="drow"><span>${esc(i.name ?? t('noItem'))}</span><b>${money(i.amount)}</b></div>`).join('')}</div></div></details>` : ''}
+      <div class="trow tfoot"><span>${t('netProfit')}</span><span class="n">${money(s.totalIncome)}</span><span class="n">${money(s.totalExpenses)}</span><span class="n${s.net < 0 ? ' neg' : ''}">${money(s.net)}</span><span></span></div>
+    </div>` : emptyBox('chart-bar', t('noData'))}
   </section>`;
 
   const pRows = s.byPerson.filter((r) => r.income || r.expense);
@@ -136,19 +150,22 @@ function vDashboard() {
   const recentCard = `<section class="card">
     <div class="card-h"><h2>${ic('history')} ${t('recent')}</h2></div>
     ${recent.length ? `<ul class="feed">${recent.map((x) => {
-    const title = x._k === 'inc' ? (cat(x.categoryId)?.name || '') : (x.kind === 'private' ? t('kindPrivateShort') : (cat(x.categoryId)?.name || ''));
+    const main = x._k === 'inc' ? (typeOf(x.typeId)?.name || '') : (x.kind === 'general' ? t('kindGeneralShort') : (typeOf(x.typeId)?.name || ''));
+    const subName = x._k === 'inc' ? catOf(x.categoryId)?.name : itemOf(x.itemId)?.name;
+    const extra = [subName, x.details].filter(Boolean).join(' · ');
     return `<li><span class="feed-ic ${x._k}">${ic(x._k === 'inc' ? 'arrow-down-left' : 'arrow-up-right')}</span>
-        <div class="feed-main"><div class="feed-t">${esc(title)}${x.details ? ` <span class="muted">· ${esc(x.details)}</span>` : ''}</div><div class="feed-s"><span dir="ltr">${fmtDate(x.date)}</span>${per(x.personId) ? ` · ${t('by')} ${esc(per(x.personId).name)}` : ''}</div></div>
-        <div class="feed-a">${x._k === 'exp' ? '<span class="sign">−</span>' : '<span class="sign">+</span>'}${money(x.amount)}</div></li>`;
+        <div class="feed-main"><div class="feed-t">${esc(main)}${extra ? ` <span class="muted">· ${esc(extra)}</span>` : ''}</div><div class="feed-s"><span dir="ltr">${fmtDate(x.date)}</span>${per(x.personId) ? ` · ${t('by')} ${esc(per(x.personId).name)}` : ''}</div></div>
+        <div class="feed-a"><span class="sign">${x._k === 'exp' ? '−' : '+'}</span>${money(x.amount)}</div></li>`;
   }).join('')}</ul>` : emptyBox('history', t('noData'))}
   </section>`;
 
   return head(t('navDashboard'), `<button class="btn btn-inc" data-act="addIncome">${ic('plus')}${t('addIncome')}</button><button class="btn btn-exp" data-act="addExpense">${ic('plus')}${t('addExpense')}</button>`)
     + periodCtl()
-    + (S.data.categories.length ? '' : `<section class="card">${emptyBox('category', t('emptyCategories'), `<button class="btn btn-gold" data-act="addCategory">${ic('plus')}${t('addCategory')}</button>`)}</section>`)
+    + (S.data.types.length ? '' : `<section class="card">${emptyBox('category', t('emptyTypes'), `<button class="btn btn-gold" data-act="addType">${ic('plus')}${t('addType')}</button>`)}</section>`)
     + hero + tiles
     + (hasAny && S.period.mode !== 'day' ? chartCard(s) : '')
-    + `<div class="grid-2">${catCard}<div class="stack">${perCard}${recentCard}</div></div>`;
+    + typeCard
+    + `<div class="grid-2">${recentCard}${perCard}</div>`;
 }
 
 function tile(cls, icon, label, value, n) {
@@ -162,20 +179,10 @@ function emptyBox(icon, text, action = '') {
 function chartCard(s) {
   const { unit, buckets } = series(S.data, range(), s);
   if (!buckets.length) return '';
-  const max = Math.max(1, ...buckets.map((b) => Math.max(b.income, b.expense)));
-  const nice = niceMax(max);
-  const n = buckets.length;
-  const every = Math.ceil(n / 12);
-  const label = (b) => {
-    if (unit === 'day') return String(Number(b.key.slice(8)));
-    if (unit === 'month') return monthName(Number(b.key.slice(5)));
-    return b.key;
-  };
-  const full = (b) => {
-    if (unit === 'day') return fmtDate(b.key);
-    if (unit === 'month') return `${monthName(Number(b.key.slice(5)))} ${b.key.slice(0, 4)}`;
-    return b.key;
-  };
+  const nice = niceMax(Math.max(1, ...buckets.map((b) => Math.max(b.income, b.expense))));
+  const every = Math.ceil(buckets.length / 12);
+  const label = (b) => (unit === 'day' ? String(Number(b.key.slice(8))) : unit === 'month' ? monthName(Number(b.key.slice(5))) : b.key);
+  const full = (b) => (unit === 'day' ? fmtDate(b.key) : unit === 'month' ? `${monthName(Number(b.key.slice(5)))} ${b.key.slice(0, 4)}` : b.key);
   return `<section class="card">
     <div class="card-h"><h2>${ic('chart-bar')} ${t('overTime')}</h2>
       <div class="legend"><span><i class="sw inc"></i>${t('incomes')}</span><span><i class="sw exp"></i>${t('expenses')}</span></div></div>
@@ -194,14 +201,14 @@ function chartCard(s) {
 function niceMax(v) {
   const p = Math.pow(10, Math.floor(Math.log10(v)));
   const m = v / p;
-  const step = m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10;
-  return step * p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
 }
 
 // ============ incomes ============
 function opts(list, sel, allLabel) {
   return `<option value="">${allLabel}</option>` + list.map((x) => `<option value="${x.id}"${sel === x.id ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
 }
+const typeChip = (id) => `<span class="chip"><i class="dot" style="background:${esc(typeOf(id)?.color || '#999')}"></i>${esc(typeOf(id)?.name || t('unspecified'))}</span>`;
 
 function vIncomes() {
   const f = S.fInc;
@@ -209,8 +216,9 @@ function vIncomes() {
     + periodCtl()
     + `<div class="toolbar">
       <div class="search">${ic('search')}<input class="inp" data-in="incQ" placeholder="${t('search')}" value="${esc(f.q)}"></div>
-      <select class="inp" data-ch="incCat">${opts(S.data.categories, f.categoryId, t('allCategories'))}</select>
-      <select class="inp" data-ch="incPer">${opts(S.data.people, f.personId, t('allPeople'))}</select>
+      <select class="inp" data-ch="incType" aria-label="${t('incomeType')}">${opts(S.data.types, f.typeId, t('allTypes'))}</select>
+      <select class="inp" data-ch="incCat" aria-label="${t('category')}"${f.typeId ? '' : ' disabled'}>${opts(catsOf(f.typeId), f.categoryId, t('allCategories'))}</select>
+      <select class="inp" data-ch="incPer" aria-label="${t('by')}">${opts(S.data.people, f.personId, t('allPeople'))}</select>
     </div><div id="list">${incomesList()}</div>`;
 }
 
@@ -218,19 +226,17 @@ function incomesList() {
   const list = filterIncomes(S.data, range(), S.fInc);
   if (!list.length) return `<section class="card">${emptyBox('arrow-down-left', t('emptyIncomes'))}</section>`;
   const total = list.reduce((a, x) => a + x.amount, 0);
-  const linked = {};
-  for (const e of S.data.expenses) if (e.incomeId) linked[e.incomeId] = (linked[e.incomeId] || 0) + e.amount;
-  return `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('date')}</th><th>${t('category')}</th><th class="w">${t('details')}</th><th>${t('by')}</th><th class="n">${t('amount')}</th><th class="n">${t('itsExpenses')}</th><th class="act"></th></tr></thead><tbody>
+  return `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('date')}</th><th>${t('incomeType')}</th><th>${t('category')}</th><th class="w">${t('details')}</th><th>${t('by')}</th><th class="n">${t('amount')}</th><th class="act"></th></tr></thead><tbody>
     ${list.map((x) => `<tr>
       <td dir="ltr" class="d">${fmtDate(x.date)}</td>
-      <td><span class="chip"><i class="dot" style="background:${esc(cat(x.categoryId)?.color || '#999')}"></i>${esc(cat(x.categoryId)?.name || t('unspecified'))}</span></td>
-      <td class="w">${esc(x.details) || '<span class="muted">—</span>'}</td>
-      <td>${esc(per(x.personId)?.name || '') || '<span class="muted">—</span>'}</td>
+      <td>${typeChip(x.typeId)}</td>
+      <td>${esc(catOf(x.categoryId)?.name || '') || dash}</td>
+      <td class="w">${esc(x.details) || dash}</td>
+      <td>${esc(per(x.personId)?.name || '') || dash}</td>
       <td class="n b">${money(x.amount)}</td>
-      <td class="n">${linked[x.id] ? money(linked[x.id]) : '<span class="muted">—</span>'}</td>
-      <td class="act"><button class="icon-btn" data-act="addExpenseFor" data-id="${x.id}" title="${t('addExpenseFor')}" aria-label="${t('addExpenseFor')}">${ic('receipt-2')}</button><button class="icon-btn" data-act="editIncome" data-id="${x.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delIncome" data-id="${x.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td>
+      <td class="act"><button class="icon-btn" data-act="editIncome" data-id="${x.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delIncome" data-id="${x.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td>
     </tr>`).join('')}
-    </tbody><tfoot><tr><td colspan="4">${t('total')} <span class="muted">(${list.length})</span></td><td class="n">${money(total)}</td><td colspan="2"></td></tr></tfoot></table></section>`;
+    </tbody><tfoot><tr><td colspan="5">${t('total')} <span class="muted">(${list.length})</span></td><td class="n">${money(total)}</td><td></td></tr></tfoot></table></section>`;
 }
 
 // ============ expenses ============
@@ -240,56 +246,65 @@ function vExpenses() {
     + periodCtl()
     + `<div class="toolbar">
       <div class="search">${ic('search')}<input class="inp" data-in="expQ" placeholder="${t('search')}" value="${esc(f.q)}"></div>
-      <select class="inp" data-ch="expKind"><option value="">${t('allTypes')}</option><option value="category"${f.kind === 'category' ? ' selected' : ''}>${t('kindCategoryShort')}</option><option value="private"${f.kind === 'private' ? ' selected' : ''}>${t('kindPrivateShort')}</option></select>
-      <select class="inp" data-ch="expCat">${opts(S.data.categories, f.categoryId, t('allCategories'))}</select>
-      <select class="inp" data-ch="expPer">${opts(S.data.people, f.personId, t('allPeople'))}</select>
+      <select class="inp" data-ch="expKind" aria-label="${t('kind')}"><option value="">${t('allKinds')}</option><option value="type"${f.kind === 'type' ? ' selected' : ''}>${t('kindType')}</option><option value="general"${f.kind === 'general' ? ' selected' : ''}>${t('kindGeneral')}</option></select>
+      <select class="inp" data-ch="expType" aria-label="${t('incomeType')}">${opts(S.data.types, f.typeId, t('allTypes'))}</select>
+      <select class="inp" data-ch="expItem" aria-label="${t('item')}">${opts(S.data.items, f.itemId, t('allItems'))}</select>
+      <select class="inp" data-ch="expPer" aria-label="${t('by')}">${opts(S.data.people, f.personId, t('allPeople'))}</select>
     </div><div id="list">${expensesList()}</div>`;
-}
-
-function incomeLabel(x) {
-  return `${fmtDate(x.date)} — ${x.details || cat(x.categoryId)?.name || ''} — ${fmt(x.amount)}`;
 }
 
 function expensesList() {
   const list = filterExpenses(S.data, range(), S.fExp);
   if (!list.length) return `<section class="card">${emptyBox('arrow-up-right', t('emptyExpenses'))}</section>`;
   const total = list.reduce((a, x) => a + x.amount, 0);
-  return `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('date')}</th><th>${t('type')}</th><th class="w">${t('details')}</th><th>${t('by')}</th><th class="n">${t('amount')}</th><th class="act"></th></tr></thead><tbody>
-    ${list.map((x) => {
-    const inc = x.incomeId ? S.data.incomes.find((i) => i.id === x.incomeId) : null;
-    return `<tr>
+  return `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('date')}</th><th>${t('incomeType')}</th><th>${t('item')}</th><th class="w">${t('details')}</th><th>${t('by')}</th><th class="n">${t('amount')}</th><th class="act"></th></tr></thead><tbody>
+    ${list.map((x) => `<tr>
       <td dir="ltr" class="d">${fmtDate(x.date)}</td>
-      <td>${x.kind === 'private' ? `<span class="chip chip-priv">${ic('wallet')}${t('kindPrivateShort')}</span>` : `<span class="chip"><i class="dot" style="background:${esc(cat(x.categoryId)?.color || '#999')}"></i>${esc(cat(x.categoryId)?.name || t('unspecified'))}</span>`}</td>
-      <td class="w">${esc(x.details) || '<span class="muted">—</span>'}${inc ? `<div class="sub">${ic('link')} ${t('linkedTo')}: <span dir="auto">${esc(incomeLabel(inc))}</span></div>` : ''}</td>
-      <td>${esc(per(x.personId)?.name || '') || '<span class="muted">—</span>'}</td>
+      <td>${x.kind === 'general' ? `<span class="chip chip-priv">${ic('wallet')}${t('kindGeneralShort')}</span>` : typeChip(x.typeId)}</td>
+      <td>${esc(itemOf(x.itemId)?.name || '') || dash}</td>
+      <td class="w">${esc(x.details) || dash}</td>
+      <td>${esc(per(x.personId)?.name || '') || dash}</td>
       <td class="n b">${money(x.amount)}</td>
       <td class="act"><button class="icon-btn" data-act="editExpense" data-id="${x.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delExpense" data-id="${x.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td>
-    </tr>`;
-  }).join('')}
-    </tbody><tfoot><tr><td colspan="4">${t('total')} <span class="muted">(${list.length})</span></td><td class="n">${money(total)}</td><td></td></tr></tfoot></table></section>`;
+    </tr>`).join('')}
+    </tbody><tfoot><tr><td colspan="5">${t('total')} <span class="muted">(${list.length})</span></td><td class="n">${money(total)}</td><td></td></tr></tfoot></table></section>`;
 }
 
-// ============ categories & people ============
-function vCategories() {
+// ============ types & categories, items, people ============
+function vTypes() {
   const s = summarize(S.data, null);
-  const body = S.data.categories.length ? `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('category')}</th><th class="n">${t('incomes')}</th><th class="n">${t('expenses')}</th><th class="n">${t('net')}</th><th class="act"></th></tr></thead><tbody>
-    ${s.byCategory.map((r) => `<tr><td><div class="cat-cell"><i class="dot dot-lg" style="background:${esc(r.color)}"></i><span class="b">${esc(r.name)}</span></div></td>
-      <td class="n">${money(r.income)} <span class="muted">(${r.nInc})</span></td><td class="n">${money(r.expense)} <span class="muted">(${r.nExp})</span></td><td class="n b${r.net < 0 ? ' neg' : ''}">${money(r.net)}</td>
-      <td class="act"><button class="icon-btn" data-act="editCategory" data-id="${r.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delCategory" data-id="${r.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td></tr>`).join('')}
-    </tbody></table></section><p class="note">${ic('info-circle')} ${t('pAll')}</p>`
-    : `<section class="card">${emptyBox('category', t('emptyCategories'), `<button class="btn btn-primary" data-act="addCategory">${ic('plus')}${t('addCategory')}</button>`)}</section>`;
-  return head(t('navCategories'), `<button class="btn btn-primary" data-act="addCategory">${ic('plus')}${t('addCategory')}</button>`) + body;
+  const addBtn = `<button class="btn btn-primary" data-act="addType">${ic('plus')}${t('addType')}</button>`;
+  if (!S.data.types.length) return head(t('navTypes'), addBtn) + `<section class="card">${emptyBox('category', t('emptyTypes'), addBtn)}</section>`;
+  return head(t('navTypes'), addBtn) + s.byType.map((r) => `<section class="card type-card" style="--c:${esc(r.color)}">
+      <div class="type-h">
+        <div class="cat-cell"><i class="dot dot-lg" style="background:${esc(r.color)}"></i><h2>${esc(r.name)}</h2></div>
+        <div class="type-nums"><span>${t('incomes')} <b>${money(r.income)}</b></span><span>${t('expenses')} <b>${money(r.expense)}</b></span><span>${t('remaining')} <b class="${r.net < 0 ? 'neg' : ''}">${money(r.net)}</b></span></div>
+        <div class="type-act"><button class="btn btn-ghost btn-sm" data-act="addCategory" data-id="${r.id}">${ic('plus')}${t('addCategory')}</button><button class="icon-btn" data-act="editType" data-id="${r.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delType" data-id="${r.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></div>
+      </div>
+      ${r.cats.length ? `<ul class="cat-list">${r.cats.map((c) => `<li><span class="cat-name">${ic('tag')} ${esc(c.name ?? t('noCategory'))}</span><span class="n">${money(c.income)} <span class="muted">(${c.n})</span></span><span class="act">${c.id ? `<button class="icon-btn" data-act="editCategory" data-id="${c.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delCategory" data-id="${c.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button>` : ''}</span></li>`).join('')}</ul>` : `<p class="muted small type-empty">${t('emptyCategories')}</p>`}
+    </section>`).join('') + `<p class="note">${ic('info-circle')} ${t('pAll')}</p>`;
+}
+
+function vItems() {
+  const s = summarize(S.data, null);
+  const addBtn = `<button class="btn btn-primary" data-act="addItem">${ic('plus')}${t('addItem')}</button>`;
+  if (!S.data.items.length) return head(t('navItems'), addBtn) + `<section class="card">${emptyBox('list-details', t('emptyItems'), addBtn)}</section>`;
+  const got = Object.fromEntries(s.byItem.map((r) => [r.id, r]));
+  return head(t('navItems'), addBtn) + `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('item')}</th><th class="n">${t('forTypes')}</th><th class="n">${t('general')}</th><th class="n">${t('total')}</th><th class="act"></th></tr></thead><tbody>
+    ${S.data.items.map((it) => { const r = got[it.id] || { type: 0, general: 0, amount: 0, n: 0 }; return `<tr><td><div class="cat-cell"><span class="avatar">${ic('receipt-2')}</span><span class="b">${esc(it.name)}</span></div></td><td class="n">${money(r.type)}</td><td class="n">${money(r.general)}</td><td class="n b">${money(r.amount)} <span class="muted">(${r.n})</span></td>
+      <td class="act"><button class="icon-btn" data-act="editItem" data-id="${it.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delItem" data-id="${it.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td></tr>`; }).join('')}
+    </tbody></table></section><p class="note">${ic('info-circle')} ${t('pAll')}</p>`;
 }
 
 function vPeople() {
   const s = summarize(S.data, null);
-  const body = S.data.people.length ? `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('name')}</th><th class="n">${t('broughtIncome')}</th><th class="n">${t('paidExpenses')}</th><th class="act"></th></tr></thead><tbody>
+  const addBtn = `<button class="btn btn-primary" data-act="addPerson">${ic('plus')}${t('addPerson')}</button>`;
+  if (!S.data.people.length) return head(t('navPeople'), addBtn) + `<section class="card">${emptyBox('users', t('emptyPeople'), addBtn)}</section>`;
+  return head(t('navPeople'), addBtn) + `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('name')}</th><th class="n">${t('broughtIncome')}</th><th class="n">${t('paidExpenses')}</th><th class="act"></th></tr></thead><tbody>
     ${s.byPerson.map((r) => `<tr><td><div class="cat-cell"><span class="avatar">${ic('user')}</span><span class="b">${esc(r.name)}</span></div></td>
       <td class="n">${money(r.income)} <span class="muted">(${r.nInc})</span></td><td class="n">${money(r.expense)} <span class="muted">(${r.nExp})</span></td>
       <td class="act"><button class="icon-btn" data-act="editPerson" data-id="${r.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delPerson" data-id="${r.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td></tr>`).join('')}
-    </tbody></table></section><p class="note">${ic('info-circle')} ${t('pAll')}</p>`
-    : `<section class="card">${emptyBox('users', t('emptyPeople'), `<button class="btn btn-primary" data-act="addPerson">${ic('plus')}${t('addPerson')}</button>`)}</section>`;
-  return head(t('navPeople'), `<button class="btn btn-primary" data-act="addPerson">${ic('plus')}${t('addPerson')}</button>`) + body;
+    </tbody></table></section><p class="note">${ic('info-circle')} ${t('pAll')}</p>`;
 }
 
 // ============ reports ============
@@ -300,13 +315,14 @@ function reportDoc() {
 }
 
 function vReports() {
-  const secs = [['summary', 'secSummary'], ['byCategory', 'secByCategory'], ['byPerson', 'secByPerson'], ['incomes', 'secIncomes'], ['expenses', 'secExpenses']];
+  const secs = [['summary', 'secSummary'], ['byType', 'secByType'], ['byItem', 'secByItem'], ['byPerson', 'secByPerson'], ['incomes', 'secIncomes'], ['expenses', 'secExpenses']];
   return head(t('navReports'), `<button class="btn btn-ghost" data-act="printReport">${ic('printer')}${t('print')}</button><button class="btn btn-gold" data-act="pdfReport">${ic('file-type-pdf')}${t('savePdf')}</button>`)
     + periodCtl()
     + `<div class="report-layout">
       <aside class="card report-opts">
         <h2>${ic('filter')} ${t('filterLabel')}</h2>
-        <label class="fld"><span>${t('category')}</span><select class="inp" data-ch="repCat">${opts(S.data.categories, S.rep.categoryId, t('allCategories'))}</select></label>
+        <label class="fld"><span>${t('incomeType')}</span><select class="inp" data-ch="repType">${opts(S.data.types, S.rep.typeId, t('allTypes'))}</select></label>
+        <label class="fld"><span>${t('category')}</span><select class="inp" data-ch="repCat"${S.rep.typeId ? '' : ' disabled'}>${opts(catsOf(S.rep.typeId), S.rep.categoryId, t('allCategories'))}</select></label>
         <label class="fld"><span>${t('by')}</span><select class="inp" data-ch="repPer">${opts(S.data.people, S.rep.personId, t('allPeople'))}</select></label>
         <h2>${ic('list-check')} ${t('reportOptions')}</h2>
         ${secs.map(([k, key]) => `<label class="check"><input type="checkbox" data-ch="repSec" data-v="${k}"${S.rep.sec[k] ? ' checked' : ''}><span>${t(key)}</span></label>`).join('')}
@@ -318,8 +334,7 @@ function vReports() {
 function fitPaper() {
   const wrap = $('#paper-wrap'), paper = $('#paper');
   if (!wrap || !paper) return;
-  const scale = Math.min(1, (wrap.clientWidth - 32) / 794);
-  paper.style.zoom = scale;
+  paper.style.zoom = Math.min(1, (wrap.clientWidth - 32) / 794);
 }
 
 // ============ settings & about ============
@@ -346,6 +361,10 @@ function vSettings() {
     <section class="card"><h2>${ic('database')} ${t('backup')}</h2>
       <p class="p">${t('backupNote')}</p>
       <div class="row"><button class="btn btn-primary" data-act="backupExport">${ic('download')}${t('backupExport')}</button><button class="btn btn-ghost" data-act="backupImport">${ic('upload')}${t('backupImport')}</button></div>
+    </section>
+    <section class="card"><h2>${ic('volume')} ${t('sounds')}</h2>
+      <label class="switch"><input type="checkbox" data-ch="sound"${st.sound ? ' checked' : ''}><i></i><span>${t('soundToggle')}</span></label>
+      <label class="range"><span>${t('volume')}</span><input type="range" min="0" max="100" step="5" value="${Math.round((st.volume ?? 0.5) * 100)}" data-ch="volume"${st.sound ? '' : ' disabled'}></label>
     </section>
     <section class="card"><h2>${ic('player-play')} ${t('startup')}</h2>
       <label class="switch"><input type="checkbox" data-ch="splash"${st.splash ? ' checked' : ''}><i></i><span>${t('splashToggle')}</span></label>
@@ -411,7 +430,7 @@ function onUpdate(evt) {
 // ============ modal, toast ============
 let modalState = null;
 function openModal({ title, icon, body, submit, submitCls = 'btn-primary', onSubmit, onChange, wide }) {
-  modalState = { onSubmit, onChange };
+  modalState = { onSubmit, onChange, busy: false };
   $('#modal-root').innerHTML = `<div class="overlay" data-act="overlay"><form class="modal${wide ? ' wide' : ''}" novalidate>
     <div class="modal-h"><h2>${icon ? ic(icon) : ''}${title}</h2><button type="button" class="icon-btn" data-act="closeModal" aria-label="${t('close')}">${ic('x')}</button></div>
     <div class="modal-b">${body}</div>
@@ -420,14 +439,34 @@ function openModal({ title, icon, body, submit, submitCls = 'btn-primary', onSub
   const first = $('#modal-root [autofocus]') || $('#modal-root input, #modal-root select');
   if (first) setTimeout(() => first.focus(), 30);
 }
-function closeModal() { modalState = null; $('#modal-root').innerHTML = ''; }
+function closeModal() {
+  modalState = null;
+  const root = $('#modal-root');
+  const ov = root.firstElementChild;
+  if (!ov) return;
+  ov.classList.add('closing');
+  setTimeout(() => { if (root.firstElementChild === ov) root.innerHTML = ''; }, 170);
+}
+// Shows a check mark in the save button, then closes the window and refreshes the screen.
+function finish(form, msg = t('saved')) {
+  if (modalState) modalState.busy = true;
+  persist();
+  play('save');
+  const btn = form.querySelector('[type="submit"]');
+  if (btn) { btn.classList.add('done'); btn.innerHTML = ic('check'); }
+  setTimeout(() => { closeModal(); renderView(); toast(msg); }, 360);
+}
 function fieldErr(name, msg) {
   const el = $(`#modal-root [data-err="${name}"]`);
   if (el) el.textContent = msg || '';
+  if (msg) play('error');
   return !msg;
 }
 function confirmBox(text, yes, cb, cls = 'btn-exp') {
   openModal({ title: yes, icon: 'alert-triangle', body: `<p class="p">${text}</p>`, submit: yes, submitCls: cls, onSubmit: () => { closeModal(); cb(); } });
+}
+function infoBox(title, text) {
+  openModal({ title, icon: 'info-circle', body: `<p class="p">${text}</p>`, submit: t('close'), onSubmit: closeModal });
 }
 let toastTimer = null;
 function toast(msg, action) {
@@ -437,14 +476,12 @@ function toast(msg, action) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { root.innerHTML = ''; }, action ? 7000 : 2600);
 }
+function removed() { persist(); play('del'); renderView(); toast(t('deleted')); }
 
 // ============ forms ============
-function pickOrNew(name, list, value, newKey, placeholderKey, allowEmpty) {
-  return `<select class="inp" name="${name}" data-pick>
-      ${allowEmpty ? `<option value="">${t('unspecified')}</option>` : (list.length ? '' : `<option value="" disabled selected hidden></option>`)}
-      ${list.map((x) => `<option value="${x.id}"${value === x.id ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}
-      <option value="__new">${t(newKey)}</option>
-    </select>
+// A select whose last option creates a new entry; a text box for the new name appears under it.
+function pick(name, options, newKey, placeholderKey) {
+  return `<select class="inp" name="${name}" data-pick>${options}<option value="__new">${t(newKey)}</option></select>
     <input class="inp new-inp" name="${name}New" placeholder="${t(placeholderKey)}" hidden>`;
 }
 function syncPick(form) {
@@ -454,86 +491,109 @@ function syncPick(form) {
     if (inp.hidden === on) { inp.hidden = !on; if (on) inp.focus(); }
   });
 }
-// Resolves a select-or-new field to an id, creating the item when needed. Returns null when a new name is missing.
-function resolvePick(fd, name, listKey) {
+const optList = (list, selected) => list.map((x) => `<option value="${x.id}"${selected === x.id ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
+const typeOptions = (selected) => (S.data.types.length ? '' : '<option value="" disabled selected hidden></option>') + optList(S.data.types, selected);
+const catOptions = (typeId, selected) => `<option value="">${t('noCategory')}</option>` + optList(catsOf(typeId), selected);
+const personOptions = (selected) => `<option value="">${t('unspecified')}</option>` + optList(S.data.people, selected);
+// Items already used with the chosen type come first.
+function itemOptions(typeId, selected) {
+  const used = {};
+  for (const e of S.data.expenses) if (e.itemId && (typeId ? e.typeId === typeId : e.kind === 'general')) used[e.itemId] = (used[e.itemId] || 0) + 1;
+  const list = [...S.data.items].sort((a, b) => (used[b.id] || 0) - (used[a.id] || 0));
+  return `<option value="">${t('noItem')}</option>` + optList(list, selected);
+}
+function setOptions(sel, html) {
+  sel.innerHTML = html + `<option value="__new">${sel.querySelector('option[value="__new"]').textContent}</option>`;
+}
+// Returns the chosen id, creating the entry when "+ new" was used. `null` means a new name is missing.
+function resolvePick(fd, name, list, make, same = () => true) {
   const v = fd.get(name);
   if (v !== '__new') return v || '';
   const nm = (fd.get(name + 'New') || '').trim();
   if (!nm) return null;
-  const list = S.data[listKey];
-  const hit = list.find((x) => x.name.trim() === nm);
+  const hit = list.find((x) => x.name.trim() === nm && same(x));
   if (hit) return hit.id;
-  const item = listKey === 'categories' ? { id: uid(), name: nm, color: COLORS[list.length % COLORS.length] } : { id: uid(), name: nm };
+  const item = { id: uid(), name: nm, ...make() };
   list.push(item);
   return item.id;
 }
+const missingNew = (fd, name) => fd.get(name) === '__new' && !(fd.get(name + 'New') || '').trim();
 
 function amountField(value) {
   return `<label class="fld"><span>${t('amount')}</span><div class="amount"><input class="inp" name="amount" dir="ltr" inputmode="numeric" autocomplete="off" data-in="amount" value="${value ? fmt(value) : ''}" autofocus><em>${t('cur')}</em></div><div class="err" data-err="amount"></div></label>`;
 }
+const saveLabel = () => `${ic('check')}${t('save')}`;
 
 function incomeForm(id) {
   const x = id ? S.data.incomes.find((i) => i.id === id) : null;
   const st = S.data.settings;
-  const v = x || { amount: 0, categoryId: S.fInc.categoryId || S.data.categories[0]?.id || '', personId: st.lastIncPerson && per(st.lastIncPerson) ? st.lastIncPerson : '', date: S.period.mode === 'day' ? S.period.day : todayStr(), details: '' };
+  const v = x || { amount: 0, typeId: S.fInc.typeId || st.lastIncType || S.data.types[0]?.id || '', categoryId: S.fInc.categoryId || '', personId: st.lastIncPerson && per(st.lastIncPerson) ? st.lastIncPerson : '', date: S.period.mode === 'day' ? S.period.day : todayStr(), details: '' };
+  if (!typeOf(v.typeId)) v.typeId = S.data.types[0]?.id || '';
+  if (catOf(v.categoryId)?.typeId !== v.typeId) v.categoryId = '';
   openModal({
-    title: x ? t('editIncome') : t('addIncome'), icon: 'arrow-down-left', submit: `${ic('check')}${t('save')}`, submitCls: 'btn-inc',
+    title: x ? t('editIncome') : t('addIncome'), icon: 'arrow-down-left', submit: saveLabel(), submitCls: 'btn-inc',
     body: `<div class="form-grid">
       ${amountField(v.amount)}
       <label class="fld"><span>${t('date')}</span><input class="inp" type="date" name="date" value="${v.date}"><div class="err" data-err="date"></div></label>
-      <label class="fld"><span>${t('category')}</span>${pickOrNew('categoryId', S.data.categories, v.categoryId, 'newCategory', 'newCategoryName', false)}<div class="err" data-err="categoryId"></div></label>
-      <label class="fld"><span>${t('by')}</span>${pickOrNew('personId', S.data.people, v.personId, 'newPerson', 'newPersonName', true)}<div class="err" data-err="personId"></div></label>
+      <label class="fld"><span>${t('incomeType')}</span>${pick('typeId', typeOptions(v.typeId), 'newType', 'newTypeName')}<div class="err" data-err="typeId"></div></label>
+      <label class="fld"><span>${t('category')}</span>${pick('categoryId', catOptions(v.typeId, v.categoryId), 'newCategory', 'newCategoryName')}<div class="err" data-err="categoryId"></div></label>
+      <label class="fld span-2"><span>${t('by')}</span>${pick('personId', personOptions(v.personId), 'newPerson', 'newPersonName')}<div class="err" data-err="personId"></div></label>
       <label class="fld span-2"><span>${t('details')}</span><textarea class="inp" name="details" rows="3" placeholder="${t('detailsHint')}">${esc(v.details)}</textarea></label>
     </div>`,
-    onChange: (form) => syncPick(form),
+    onChange: (form, e) => {
+      if (e && e.target.name === 'typeId') setOptions(form.elements.categoryId, catOptions(e.target.value, ''));
+      syncPick(form);
+    },
     onSubmit: (form) => {
       const fd = new FormData(form);
       const amount = parseAmount(fd.get('amount'));
       let ok = fieldErr('amount', amount > 0 ? '' : t('errAmount'));
       ok = fieldErr('date', fd.get('date') ? '' : t('errDate')) && ok;
-      const rawCat = fd.get('categoryId');
-      if (!rawCat || (rawCat === '__new' && !(fd.get('categoryIdNew') || '').trim())) ok = fieldErr('categoryId', t('errCategory')) && false; else fieldErr('categoryId', '');
-      if (fd.get('personId') === '__new' && !(fd.get('personIdNew') || '').trim()) ok = fieldErr('personId', t('errName')) && false; else fieldErr('personId', '');
+      ok = fieldErr('typeId', !fd.get('typeId') || missingNew(fd, 'typeId') ? t('errType') : '') && ok;
+      ok = fieldErr('categoryId', missingNew(fd, 'categoryId') ? t('errName') : '') && ok;
+      ok = fieldErr('personId', missingNew(fd, 'personId') ? t('errName') : '') && ok;
       if (!ok) return;
-      const rec = { amount, date: fd.get('date'), categoryId: resolvePick(fd, 'categoryId', 'categories'), personId: resolvePick(fd, 'personId', 'people'), details: (fd.get('details') || '').trim() };
+      const typeId = resolvePick(fd, 'typeId', S.data.types, () => ({ color: COLORS[S.data.types.length % COLORS.length] }));
+      const categoryId = resolvePick(fd, 'categoryId', S.data.categories, () => ({ typeId }), (c) => c.typeId === typeId);
+      const rec = { amount, date: fd.get('date'), typeId, categoryId, personId: resolvePick(fd, 'personId', S.data.people, () => ({})), details: (fd.get('details') || '').trim() };
       if (x) Object.assign(x, rec); else S.data.incomes.push({ id: uid(), createdAt: new Date().toISOString(), ...rec });
-      S.data.settings.lastIncPerson = rec.personId;
-      persist(); closeModal(); renderView(); toast(t('saved'));
+      st.lastIncPerson = rec.personId; st.lastIncType = rec.typeId;
+      finish(form);
     },
   });
   syncPick($('#modal-root form'));
 }
 
-function incomeOptions(categoryId, selected) {
-  const list = S.data.incomes.filter((i) => i.categoryId === categoryId).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 150);
-  return `<option value="">${t('notLinked')}</option>` + list.map((i) => `<option value="${i.id}"${selected === i.id ? ' selected' : ''}>${esc(incomeLabel(i))}</option>`).join('');
-}
-
-function expenseForm(id, preset) {
+function expenseForm(id) {
   const x = id ? S.data.expenses.find((i) => i.id === id) : null;
   const st = S.data.settings;
   const v = x || {
-    amount: 0, kind: S.fExp.kind || 'category', categoryId: S.fExp.categoryId || S.data.categories[0]?.id || '', incomeId: '',
-    personId: st.lastExpPerson && per(st.lastExpPerson) ? st.lastExpPerson : '', date: S.period.mode === 'day' ? S.period.day : todayStr(), details: '', ...(preset || {}),
+    amount: 0, kind: S.fExp.kind || 'type', typeId: S.fExp.typeId || st.lastExpType || S.data.types[0]?.id || '', itemId: S.fExp.itemId || '',
+    personId: st.lastExpPerson && per(st.lastExpPerson) ? st.lastExpPerson : '', date: S.period.mode === 'day' ? S.period.day : todayStr(), details: '',
   };
+  if (!typeOf(v.typeId)) v.typeId = S.data.types[0]?.id || '';
+  const showType = (form) => { const k = form.elements.kind.value; form.querySelectorAll('[data-only="type"]').forEach((el) => { el.hidden = k !== 'type'; }); };
   openModal({
-    title: x ? t('editExpense') : t('addExpense'), icon: 'arrow-up-right', submit: `${ic('check')}${t('save')}`, submitCls: 'btn-exp',
+    title: x ? t('editExpense') : t('addExpense'), icon: 'arrow-up-right', submit: saveLabel(), submitCls: 'btn-exp',
     body: `<div class="form-grid">
-      <div class="fld span-2"><span>${t('type')}</span><div class="seg seg-full">
-        <label class="seg-btn"><input type="radio" name="kind" value="category"${v.kind === 'category' ? ' checked' : ''}>${ic('category')}${t('kindCategory')}</label>
-        <label class="seg-btn"><input type="radio" name="kind" value="private"${v.kind === 'private' ? ' checked' : ''}>${ic('wallet')}${t('kindPrivate')}</label></div></div>
+      <div class="fld span-2"><span>${t('kind')}</span><div class="seg seg-full">
+        <label class="seg-btn"><input type="radio" name="kind" value="type"${v.kind === 'type' ? ' checked' : ''}>${ic('category')}${t('kindType')}</label>
+        <label class="seg-btn"><input type="radio" name="kind" value="general"${v.kind === 'general' ? ' checked' : ''}>${ic('wallet')}${t('kindGeneral')}</label></div></div>
       ${amountField(v.amount)}
       <label class="fld"><span>${t('date')}</span><input class="inp" type="date" name="date" value="${v.date}"><div class="err" data-err="date"></div></label>
-      <label class="fld" data-only="category"><span>${t('category')}</span>${pickOrNew('categoryId', S.data.categories, v.categoryId, 'newCategory', 'newCategoryName', false)}<div class="err" data-err="categoryId"></div></label>
-      <label class="fld"><span>${t('by')}</span>${pickOrNew('personId', S.data.people, v.personId, 'newPerson', 'newPersonName', true)}<div class="err" data-err="personId"></div></label>
-      <label class="fld span-2" data-only="category"><span>${t('linkedIncome')}</span><select class="inp" name="incomeId">${incomeOptions(v.categoryId, v.incomeId)}</select></label>
+      <label class="fld" data-only="type"><span>${t('incomeType')}</span>${pick('typeId', typeOptions(v.typeId), 'newType', 'newTypeName')}<div class="err" data-err="typeId"></div></label>
+      <label class="fld"><span>${t('item')}</span>${pick('itemId', itemOptions(v.kind === 'type' ? v.typeId : '', v.itemId), 'newItem', 'newItemName')}<div class="err" data-err="itemId"></div></label>
+      <label class="fld span-2"><span>${t('by')}</span>${pick('personId', personOptions(v.personId), 'newPerson', 'newPersonName')}<div class="err" data-err="personId"></div></label>
       <label class="fld span-2"><span>${t('details')}</span><textarea class="inp" name="details" rows="3" placeholder="${t('detailsHint')}">${esc(v.details)}</textarea></label>
     </div>`,
     onChange: (form, e) => {
+      const n = e && e.target.name;
+      if (n === 'typeId' || n === 'kind') {
+        const keep = form.elements.itemId.value;
+        setOptions(form.elements.itemId, itemOptions(form.elements.kind.value === 'type' ? form.elements.typeId.value : '', keep));
+      }
+      showType(form);
       syncPick(form);
-      const kind = form.elements.kind.value;
-      form.querySelectorAll('[data-only="category"]').forEach((el) => { el.hidden = kind !== 'category'; });
-      if (e && e.target.name === 'categoryId') form.elements.incomeId.innerHTML = incomeOptions(e.target.value, '');
     },
     onSubmit: (form) => {
       const fd = new FormData(form);
@@ -541,68 +601,49 @@ function expenseForm(id, preset) {
       const amount = parseAmount(fd.get('amount'));
       let ok = fieldErr('amount', amount > 0 ? '' : t('errAmount'));
       ok = fieldErr('date', fd.get('date') ? '' : t('errDate')) && ok;
-      if (kind === 'category') {
-        const rawCat = fd.get('categoryId');
-        if (!rawCat || (rawCat === '__new' && !(fd.get('categoryIdNew') || '').trim())) ok = fieldErr('categoryId', t('errCategory')) && false; else fieldErr('categoryId', '');
-      }
-      if (fd.get('personId') === '__new' && !(fd.get('personIdNew') || '').trim()) ok = fieldErr('personId', t('errName')) && false; else fieldErr('personId', '');
+      if (kind === 'type') ok = fieldErr('typeId', !fd.get('typeId') || missingNew(fd, 'typeId') ? t('errType') : '') && ok;
+      ok = fieldErr('itemId', missingNew(fd, 'itemId') ? t('errName') : '') && ok;
+      ok = fieldErr('personId', missingNew(fd, 'personId') ? t('errName') : '') && ok;
       if (!ok) return;
       const rec = {
         kind, amount, date: fd.get('date'),
-        categoryId: kind === 'category' ? resolvePick(fd, 'categoryId', 'categories') : '',
-        incomeId: kind === 'category' ? (fd.get('incomeId') || '') : '',
-        personId: resolvePick(fd, 'personId', 'people'), details: (fd.get('details') || '').trim(),
+        typeId: kind === 'type' ? resolvePick(fd, 'typeId', S.data.types, () => ({ color: COLORS[S.data.types.length % COLORS.length] })) : '',
+        itemId: resolvePick(fd, 'itemId', S.data.items, () => ({})),
+        personId: resolvePick(fd, 'personId', S.data.people, () => ({})), details: (fd.get('details') || '').trim(),
       };
       if (x) Object.assign(x, rec); else S.data.expenses.push({ id: uid(), createdAt: new Date().toISOString(), ...rec });
-      S.data.settings.lastExpPerson = rec.personId;
-      persist(); closeModal(); renderView(); toast(t('saved'));
+      st.lastExpPerson = rec.personId; if (rec.typeId) st.lastExpType = rec.typeId;
+      finish(form);
     },
   });
   const form = $('#modal-root form');
+  showType(form);
   syncPick(form);
-  form.querySelectorAll('[data-only="category"]').forEach((el) => { el.hidden = v.kind !== 'category'; });
 }
 
-function categoryForm(id) {
-  const x = id ? cat(id) : null;
-  const color = x?.color || COLORS[S.data.categories.length % COLORS.length];
+function nameForm({ title, icon, list, entry, withColor, same = () => true, make = () => ({}) }) {
+  const color = entry?.color || COLORS[list.length % COLORS.length];
   openModal({
-    title: x ? t('editCategory') : t('addCategory'), icon: 'category', submit: `${ic('check')}${t('save')}`,
-    body: `<label class="fld"><span>${t('name')}</span><input class="inp" name="name" value="${esc(x?.name || '')}" autofocus><div class="err" data-err="name"></div></label>
-      <div class="fld"><span>${t('color')}</span><div class="swatches">${COLORS.map((c) => `<label class="swatch" style="--c:${c}"><input type="radio" name="color" value="${c}"${c === color ? ' checked' : ''}><i></i></label>`).join('')}</div></div>`,
+    title, icon, submit: saveLabel(),
+    body: `<label class="fld"><span>${t('name')}</span><input class="inp" name="name" value="${esc(entry?.name || '')}" autofocus><div class="err" data-err="name"></div></label>
+      ${withColor ? `<div class="fld"><span>${t('color')}</span><div class="swatches">${COLORS.map((c) => `<label class="swatch" style="--c:${c}"><input type="radio" name="color" value="${c}"${c === color ? ' checked' : ''}><i></i></label>`).join('')}</div></div>` : ''}`,
     onSubmit: (form) => {
       const fd = new FormData(form);
       const name = (fd.get('name') || '').trim();
       if (!fieldErr('name', name ? '' : t('errName'))) return;
-      if (S.data.categories.some((c) => c.name.trim() === name && c !== x)) return fieldErr('name', t('errExists'));
-      if (x) { x.name = name; x.color = fd.get('color'); } else S.data.categories.push({ id: uid(), name, color: fd.get('color') });
-      persist(); closeModal(); renderView(); toast(t('saved'));
-    },
-  });
-}
-
-function personForm(id) {
-  const x = id ? per(id) : null;
-  openModal({
-    title: x ? t('editPerson') : t('addPerson'), icon: 'user', submit: `${ic('check')}${t('save')}`,
-    body: `<label class="fld"><span>${t('name')}</span><input class="inp" name="name" value="${esc(x?.name || '')}" autofocus><div class="err" data-err="name"></div></label>`,
-    onSubmit: (form) => {
-      const name = (new FormData(form).get('name') || '').trim();
-      if (!fieldErr('name', name ? '' : t('errName'))) return;
-      if (S.data.people.some((c) => c.name.trim() === name && c !== x)) return fieldErr('name', t('errExists'));
-      if (x) x.name = name; else S.data.people.push({ id: uid(), name });
-      persist(); closeModal(); renderView(); toast(t('saved'));
+      if (list.some((c) => c.name.trim() === name && c !== entry && same(c))) return fieldErr('name', t('errExists'));
+      if (entry) { entry.name = name; if (withColor) entry.color = fd.get('color'); } else list.push({ id: uid(), name, ...(withColor ? { color: fd.get('color') } : {}), ...make() });
+      finish(form);
     },
   });
 }
 
 function passwordForm(mode) {
   const has = !!S.data.settings.pw;
-  const needCurrent = has;
   const fields = [];
-  if (needCurrent) fields.push(`<label class="fld"><span>${t('pwCurrent')}</span><input class="inp" type="password" name="cur" autofocus><div class="err" data-err="cur"></div></label>`);
+  if (has) fields.push(`<label class="fld"><span>${t('pwCurrent')}</span><input class="inp" type="password" name="cur" autofocus><div class="err" data-err="cur"></div></label>`);
   if (mode !== 'remove') {
-    fields.push(`<label class="fld"><span>${t('pwNew')}</span><input class="inp" type="password" name="p1"${needCurrent ? '' : ' autofocus'}><div class="err" data-err="p1"></div></label>`);
+    fields.push(`<label class="fld"><span>${t('pwNew')}</span><input class="inp" type="password" name="p1"${has ? '' : ' autofocus'}><div class="err" data-err="p1"></div></label>`);
     fields.push(`<label class="fld"><span>${t('pwConfirm')}</span><input class="inp" type="password" name="p2"><div class="err" data-err="p2"></div></label>`);
     fields.push(`<p class="note">${ic('alert-triangle')} ${t('pwForgetNote')}</p>`);
   }
@@ -611,7 +652,7 @@ function passwordForm(mode) {
     body: fields.join(''),
     onSubmit: async (form) => {
       const fd = new FormData(form);
-      if (needCurrent && !(await checkPassword(fd.get('cur') || '', S.data.settings.pw))) return fieldErr('cur', t('pwWrong'));
+      if (has && !(await checkPassword(fd.get('cur') || '', S.data.settings.pw))) return fieldErr('cur', t('pwWrong'));
       fieldErr('cur', '');
       if (mode === 'remove') S.data.settings.pw = null;
       else {
@@ -620,12 +661,13 @@ function passwordForm(mode) {
         if (!fieldErr('p2', p1 === fd.get('p2') ? '' : t('pwMismatch'))) return;
         S.data.settings.pw = await makePassword(p1);
       }
-      persist(); closeModal(); renderView(); toast(t('saved'));
+      finish(form);
     },
   });
 }
 
 // ============ actions ============
+const dropWhere = (key, id) => { S.data[key] = S.data[key].filter((x) => x.id !== id); };
 const ACT = {
   nav: (el) => go(el.dataset.v),
   pmode: (el) => { S.period.mode = el.dataset.v; renderView(); },
@@ -633,38 +675,37 @@ const ACT = {
   ptoday: () => { S.period.day = todayStr(); renderView(); },
   addIncome: () => incomeForm(),
   editIncome: (el) => incomeForm(el.dataset.id),
-  delIncome: (el) => confirmBox(t('confirmDeleteIncome'), t('yesDelete'), () => {
-    S.data.incomes = S.data.incomes.filter((x) => x.id !== el.dataset.id);
-    S.data.expenses.forEach((e) => { if (e.incomeId === el.dataset.id) e.incomeId = ''; });
-    persist(); renderView(); toast(t('deleted'));
-  }),
+  delIncome: (el) => confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('incomes', el.dataset.id); removed(); }),
   addExpense: () => expenseForm(),
-  addExpenseFor: (el) => {
-    const inc = S.data.incomes.find((x) => x.id === el.dataset.id);
-    if (inc) expenseForm(null, { kind: 'category', categoryId: inc.categoryId, incomeId: inc.id });
-  },
   editExpense: (el) => expenseForm(el.dataset.id),
-  delExpense: (el) => confirmBox(t('confirmDelete'), t('yesDelete'), () => {
-    S.data.expenses = S.data.expenses.filter((x) => x.id !== el.dataset.id);
-    persist(); renderView(); toast(t('deleted'));
-  }),
-  addCategory: () => categoryForm(),
-  editCategory: (el) => categoryForm(el.dataset.id),
+  delExpense: (el) => confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('expenses', el.dataset.id); removed(); }),
+  addType: () => nameForm({ title: t('addType'), icon: 'category', list: S.data.types, withColor: true }),
+  editType: (el) => nameForm({ title: t('editType'), icon: 'category', list: S.data.types, entry: typeOf(el.dataset.id), withColor: true }),
+  delType: (el) => {
+    const id = el.dataset.id;
+    if (S.data.incomes.some((x) => x.typeId === id) || S.data.expenses.some((x) => x.typeId === id)) return infoBox(t('del'), t('inUse'));
+    confirmBox(t('confirmDeleteType'), t('yesDelete'), () => { dropWhere('types', id); S.data.categories = S.data.categories.filter((c) => c.typeId !== id); removed(); });
+  },
+  addCategory: (el) => { const typeId = el.dataset.id; nameForm({ title: `${t('addCategory')} — ${typeOf(typeId)?.name || ''}`, icon: 'tag', list: S.data.categories, same: (c) => c.typeId === typeId, make: () => ({ typeId }) }); },
+  editCategory: (el) => { const c = catOf(el.dataset.id); nameForm({ title: t('editCategory'), icon: 'tag', list: S.data.categories, entry: c, same: (o) => o.typeId === c.typeId }); },
   delCategory: (el) => {
     const id = el.dataset.id;
-    if (S.data.incomes.some((x) => x.categoryId === id) || S.data.expenses.some((x) => x.categoryId === id)) {
-      return openModal({ title: t('del'), icon: 'info-circle', body: `<p class="p">${t('inUse')}</p>`, submit: t('close'), onSubmit: closeModal });
-    }
-    confirmBox(t('confirmDelete'), t('yesDelete'), () => { S.data.categories = S.data.categories.filter((c) => c.id !== id); persist(); renderView(); toast(t('deleted')); });
+    if (S.data.incomes.some((x) => x.categoryId === id)) return infoBox(t('del'), t('inUse'));
+    confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('categories', id); removed(); });
   },
-  addPerson: () => personForm(),
-  editPerson: (el) => personForm(el.dataset.id),
+  addItem: () => nameForm({ title: t('addItem'), icon: 'list-details', list: S.data.items }),
+  editItem: (el) => nameForm({ title: t('editItem'), icon: 'list-details', list: S.data.items, entry: itemOf(el.dataset.id) }),
+  delItem: (el) => {
+    const id = el.dataset.id;
+    if (S.data.expenses.some((x) => x.itemId === id)) return infoBox(t('del'), t('inUse'));
+    confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('items', id); removed(); });
+  },
+  addPerson: () => nameForm({ title: t('addPerson'), icon: 'user', list: S.data.people }),
+  editPerson: (el) => nameForm({ title: t('editPerson'), icon: 'user', list: S.data.people, entry: per(el.dataset.id) }),
   delPerson: (el) => {
     const id = el.dataset.id;
-    if (S.data.incomes.some((x) => x.personId === id) || S.data.expenses.some((x) => x.personId === id)) {
-      return openModal({ title: t('del'), icon: 'info-circle', body: `<p class="p">${t('inUse')}</p>`, submit: t('close'), onSubmit: closeModal });
-    }
-    confirmBox(t('confirmDelete'), t('yesDelete'), () => { S.data.people = S.data.people.filter((c) => c.id !== id); persist(); renderView(); toast(t('deleted')); });
+    if (S.data.incomes.some((x) => x.personId === id) || S.data.expenses.some((x) => x.personId === id)) return infoBox(t('del'), t('inUse'));
+    confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('people', id); removed(); });
   },
   closeModal,
   overlay: (el, e) => { if (e.target === el) closeModal(); },
@@ -674,20 +715,20 @@ const ACT = {
   pwRemove: () => passwordForm('remove'),
   backupExport: async () => {
     const r = await api.backupExport(S.data, `mizan-backup-${todayStr()}.json`);
-    if (r && r.ok) toast(t('backupDone'));
+    if (r && r.ok) { play('save'); toast(t('backupDone')); }
   },
   backupImport: async () => {
     const r = await api.backupImport();
     if (!r || (!r.ok && !r.error)) return;
     const d = r.ok ? normalize(r.data) : null;
-    if (!d) return openModal({ title: t('backupImport'), icon: 'alert-triangle', body: `<p class="p">${t('badFile')}</p>`, submit: t('close'), onSubmit: closeModal });
-    confirmBox(t('restoreConfirm'), t('yesRestore'), () => { S.data = d; persist(); renderShell(); toast(t('restored')); });
+    if (!d) { play('error'); return infoBox(t('backupImport'), t('badFile')); }
+    confirmBox(t('restoreConfirm'), t('yesRestore'), () => { S.data = d; persist(); renderShell(); play('save'); toast(t('restored')); });
   },
   pdfReport: async (el) => {
     el.disabled = true;
     const r = await api.pdf(reportDoc());
     el.disabled = false;
-    if (r && r.ok && r.path) toast(t('pdfSaved'), { label: t('openFile'), run: () => api.openPath(r.path) });
+    if (r && r.ok && r.path) { play('save'); toast(t('pdfSaved'), { label: t('openFile'), run: () => api.openPath(r.path) }); }
   },
   printReport: async () => { await api.print(reportDoc()); },
   toastAct: () => { const a = $('#toast-root')._action; if (a) a.run(); $('#toast-root').innerHTML = ''; },
@@ -700,7 +741,6 @@ const ACT = {
   updLater: () => { S.upd.dismissed = true; renderUpdateBar(); },
   updInstall: () => api.update.install(),
   openSite: () => api.openExternal('https://tavriostudio.com/'),
-  unlock: () => {},
 };
 
 document.addEventListener('click', (e) => {
@@ -713,11 +753,27 @@ document.addEventListener('click', (e) => {
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   if (e.target.id === 'lock-form') return tryUnlock();
-  if (modalState && modalState.onSubmit) modalState.onSubmit(e.target);
+  if (modalState && modalState.onSubmit && !modalState.busy) modalState.onSubmit(e.target);
 });
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && modalState) closeModal();
+});
+
+// Press feedback: a ripple from the pointer position, and a short sound.
+const PRESSABLE = '.btn, .icon-btn, .seg-btn, .lang-btn, .nav-item, .credit, .swatch, .tnode > summary';
+document.addEventListener('pointerdown', (e) => {
+  const el = e.target.closest(PRESSABLE);
+  if (!el || el.disabled) return;
+  play(el.matches('.nav-item, .credit') ? 'nav' : 'click');
+  if (!el.matches('.btn, .icon-btn, .seg-btn, .lang-btn')) return;
+  const r = el.getBoundingClientRect();
+  const size = Math.max(r.width, r.height) * 2.2;
+  const dot = document.createElement('span');
+  dot.className = 'ripple';
+  dot.style.cssText = `width:${size}px;height:${size}px;left:${e.clientX - r.left - size / 2}px;top:${e.clientY - r.top - size / 2}px`;
+  el.appendChild(dot);
+  dot.addEventListener('animationend', () => dot.remove());
 });
 
 const refreshList = () => {
@@ -735,6 +791,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', (e) => {
   const el = e.target;
   if (modalState && modalState.onChange && el.closest('#modal-root')) modalState.onChange(el.closest('form'), e);
+  if (el.matches('input[type="checkbox"], input[type="radio"]')) play('toggle');
   const k = el.dataset.ch;
   if (!k) return;
   const P = S.period;
@@ -744,15 +801,20 @@ document.addEventListener('change', (e) => {
   if (k === 'pyear' && el.value) { P.year = Math.min(2100, Math.max(2000, Number(el.value) || P.year)); renderView(); }
   if (k === 'pfrom' && el.value) { P.from = el.value; renderView(); }
   if (k === 'pto' && el.value) { P.to = el.value; renderView(); }
+  if (k === 'incType') { S.fInc.typeId = el.value; S.fInc.categoryId = ''; renderView(); }
   if (k === 'incCat') { S.fInc.categoryId = el.value; refreshList(); }
   if (k === 'incPer') { S.fInc.personId = el.value; refreshList(); }
   if (k === 'expKind') { S.fExp.kind = el.value; refreshList(); }
-  if (k === 'expCat') { S.fExp.categoryId = el.value; refreshList(); }
+  if (k === 'expType') { S.fExp.typeId = el.value; refreshList(); }
+  if (k === 'expItem') { S.fExp.itemId = el.value; refreshList(); }
   if (k === 'expPer') { S.fExp.personId = el.value; refreshList(); }
+  if (k === 'repType') { S.rep.typeId = el.value; S.rep.categoryId = ''; renderView(); }
   if (k === 'repCat') { S.rep.categoryId = el.value; renderView(); }
   if (k === 'repPer') { S.rep.personId = el.value; renderView(); }
   if (k === 'repSec') { S.rep.sec[el.dataset.v] = el.checked; renderView(); }
   if (k === 'splash') { S.data.settings.splash = el.checked; persist(); }
+  if (k === 'sound') { S.data.settings.sound = el.checked; setSound(el.checked, S.data.settings.volume); persist(); renderView(); play('toggle'); }
+  if (k === 'volume') { S.data.settings.volume = Number(el.value) / 100; setSound(S.data.settings.sound, S.data.settings.volume); persist(); play('click'); }
 });
 
 window.addEventListener('resize', fitPaper);
@@ -777,10 +839,12 @@ document.addEventListener('focusout', () => { tip.hidden = true; });
 // ============ lock & splash ============
 async function tryUnlock() {
   const inp = $('#lock-input');
-  if (await checkPassword(inp.value, S.data.settings.pw)) { $('#lock').remove(); return; }
+  if (await checkPassword(inp.value, S.data.settings.pw)) { play('save'); $('#lock').remove(); return; }
+  play('error');
   $('#lock-err').textContent = t('pwWrong');
   inp.value = ''; inp.focus();
-  $('#lock .lock-box').classList.remove('shake'); void $('#lock .lock-box').offsetWidth; $('#lock .lock-box').classList.add('shake');
+  const box = $('#lock .lock-box');
+  box.classList.remove('shake'); void box.offsetWidth; box.classList.add('shake');
 }
 
 function showLock() {
@@ -808,8 +872,9 @@ function runSplash() {
 
 // ============ start ============
 async function start() {
-  const loaded = normalize(await api.load());
-  if (loaded) S.data = loaded;
+  const raw = await api.load();
+  const loaded = normalize(raw);
+  if (loaded) { S.data = loaded; if (raw && (raw.schema || 1) < loaded.schema) persist(); }
   S.version = await api.version();
   setLang(S.data.settings.lang);
   if (S.data.settings.pw) showLock();
