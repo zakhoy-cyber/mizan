@@ -4,7 +4,7 @@ import {
   emptyData, normalize, uid, todayStr, fmt, fmtDate, parseAmount, defaultPeriod, periodRange, shiftPeriod,
   filterIncomes, filterExpenses, summarize, series, makePassword, checkPassword, COLORS,
 } from './core.js';
-import { buildReport, periodLabel, balanceBars, esc, ic, money, GENERAL_COLOR } from './report.js';
+import { buildReport, periodLabel, balanceBars, esc, ic, money } from './report.js';
 import { play, setSound } from './sound.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -13,10 +13,11 @@ const dash = '<span class="muted">—</span>';
 const S = {
   data: emptyData(),
   view: 'dashboard',
+  fileId: '',
   period: defaultPeriod(),
-  fInc: { q: '', typeId: '', categoryId: '', personId: '' },
-  fExp: { q: '', kind: '', typeId: '', itemId: '', personId: '' },
-  rep: { typeId: '', categoryId: '', personId: '', sec: { summary: true, byType: true, byItem: true, byPerson: true, incomes: true, expenses: true } },
+  fInc: { q: '', fileId: '', branchId: '', personId: '' },
+  fExp: { q: '', fileId: '', branchId: '', personId: '' },
+  rep: { fileId: '', personId: '', sec: { summary: true, files: true, byPerson: true, incomes: true, expenses: true } },
   upd: { state: 'idle', version: '', percent: 0, dismissed: false, manual: false },
   version: '',
 };
@@ -27,11 +28,11 @@ function persist() {
   saveTimer = setTimeout(() => api.save(S.data), 120);
 }
 
-const typeOf = (id) => S.data.types.find((c) => c.id === id);
-const catOf = (id) => S.data.categories.find((c) => c.id === id);
-const itemOf = (id) => S.data.items.find((c) => c.id === id);
+const fileOf = (id) => S.data.files.find((c) => c.id === id);
+const branchOf = (id) => S.data.branches.find((c) => c.id === id);
 const per = (id) => S.data.people.find((p) => p.id === id);
-const catsOf = (typeId) => S.data.categories.filter((c) => c.typeId === typeId);
+const branchesOf = (fileId, side) => S.data.branches.filter((b) => b.fileId === fileId && (!side || b.side === side));
+const filesOf = (kind) => S.data.files.filter((f) => f.kind === kind);
 const range = () => periodRange(S.period);
 
 // ============ shell ============
@@ -39,13 +40,12 @@ const NAV = [
   ['dashboard', 'navDashboard', 'layout-dashboard'],
   ['incomes', 'navIncomes', 'arrow-down-left'],
   ['expenses', 'navExpenses', 'arrow-up-right'],
-  ['types', 'navTypes', 'category'],
-  ['items', 'navItems', 'list-details'],
   ['people', 'navPeople', 'users'],
   ['reports', 'navReports', 'file-analytics'],
   ['settings', 'navSettings', 'settings'],
   ['about', 'navAbout', 'info-circle'],
 ];
+const navKey = () => (S.view === 'file' ? 'dashboard' : S.view);
 
 function renderShell() {
   setLang(S.data.settings.lang);
@@ -54,15 +54,16 @@ function renderShell() {
   $('#tb-name').textContent = t('appName');
   $('#tb-tag').textContent = t('tagline');
   $('#nav').innerHTML = NAV.map(([id, key, icon]) => `
-    <button class="nav-item${S.view === id ? ' on' : ''}" data-act="nav" data-v="${id}">${ic(icon)}<span>${t(key)}</span></button>`).join('');
+    <button class="nav-item${navKey() === id ? ' on' : ''}" data-act="nav" data-v="${id}">${ic(icon)}<span>${t(key)}</span></button>`).join('');
   $('#side-credit').innerHTML = `<button class="credit" data-act="nav" data-v="about"><img src="assets/tavrio-mark.svg" alt=""><span>Tavrio Studio</span></button>`;
   renderUpdateBar();
   renderView();
 }
 
-function go(view) {
+function go(view, fileId) {
   S.view = view;
-  document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('on', b.dataset.v === view));
+  if (fileId !== undefined) S.fileId = fileId;
+  document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('on', b.dataset.v === navKey()));
   renderView();
   const v = $('#view');
   v.classList.remove('enter'); void v.offsetWidth; v.classList.add('enter');
@@ -70,7 +71,8 @@ function go(view) {
 }
 
 function renderView() {
-  const views = { dashboard: vDashboard, incomes: vIncomes, expenses: vExpenses, types: vTypes, items: vItems, people: vPeople, reports: vReports, settings: vSettings, about: vAbout };
+  if (S.view === 'file' && !fileOf(S.fileId)) S.view = 'dashboard';
+  const views = { dashboard: vDashboard, file: vFile, incomes: vIncomes, expenses: vExpenses, people: vPeople, reports: vReports, settings: vSettings, about: vAbout };
   $('#view').innerHTML = (views[S.view] || vDashboard)();
   if (S.view === 'reports') fitPaper();
 }
@@ -102,7 +104,20 @@ function periodCtl() {
   </div>`;
 }
 
-// ============ dashboard ============
+// ============ dashboard: the files ============
+const editDel = (kind, id) => `<button class="icon-btn" data-act="edit${kind}" data-id="${id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="del${kind}" data-id="${id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button>`;
+
+function fileCard(r) {
+  const inc = r.kind === 'income';
+  return `<button class="file-card" data-act="openFile" data-id="${r.id}" style="--c:${esc(r.color)}">
+    <span class="fc-top"><span class="fc-ic">${ic('folder')}</span><span class="fc-name">${esc(r.name)}</span><span class="fc-go">${ic(dir() === 'rtl' ? 'chevron-left' : 'chevron-right')}</span></span>
+    ${inc ? `<span class="fc-rows"><span>${t('incomes')}<b>${money(r.income)}</b></span><span>${t('expenses')}<b>${money(r.expense)}</b></span></span>
+    <span class="fc-net${r.net < 0 ? ' neg' : ''}">${t('remaining')}<b>${money(r.net)}</b></span>`
+    : `<span class="fc-rows one"><span>${t('count')}<b dir="ltr">${r.nExp}</b></span></span><span class="fc-net exp">${t('total')}<b>${money(r.expense)}</b></span>`}
+  </button>`;
+}
+const newFileCard = (act, key) => `<button class="file-card file-new" data-act="${act}">${ic('plus')}<span>${t(key)}</span></button>`;
+
 function vDashboard() {
   const s = summarize(S.data, range());
   const hasAny = s.incomes.length || s.expenses.length;
@@ -115,26 +130,10 @@ function vDashboard() {
     <div class="hero-bal">${balanceBars(s)}</div>
   </section>`;
 
-  const tiles = `<section class="tiles">
-    ${tile('k-inc', 'arrow-down-left', t('totalIncome'), s.totalIncome, s.incomes.length)}
-    ${tile('k-exp', 'arrow-up-right', t('typeExpenses'), s.typeExpenses, s.typeExp.length)}
-    ${tile('k-priv', 'wallet', t('generalExpenses'), s.generalExpenses, s.genExp.length)}
-  </section>`;
-
-  const rows = s.byType.filter((r) => r.income || r.expense);
-  const maxInc = Math.max(1, ...rows.map((r) => r.income));
-  const detail = (cats, items) => `<div class="tdetail">
-      <div><h3>${ic('arrow-down-left')} ${t('incomeByCategory')}</h3>${cats.filter((c) => c.income).map((c) => `<div class="drow"><span>${esc(c.name ?? t('noCategory'))}</span><b>${money(c.income)}</b></div>`).join('') || `<p class="muted small">${t('noData')}</p>`}</div>
-      <div><h3>${ic('arrow-up-right')} ${t('byItem')}</h3>${items.map((i) => `<div class="drow"><span>${esc(i.name ?? t('noItem'))}</span><b>${money(i.amount)}</b></div>`).join('') || `<p class="muted small">${t('noData')}</p>`}</div>
-    </div>`;
-  const typeCard = `<section class="card">
-    <div class="card-h"><h2>${ic('category')} ${t('byType')}</h2>${rows.length ? `<span class="hint">${t('openDetails')}</span>` : ''}</div>
-    ${rows.length || s.generalExpenses ? `<div class="tree">
-      <div class="trow thead"><span>${t('incomeType')}</span><span class="n">${t('incomes')}</span><span class="n">${t('expenses')}</span><span class="n">${t('remaining')}</span><span></span></div>
-      ${rows.map((r) => `<details class="tnode"><summary class="trow"><span><span class="cat-cell"><i class="dot" style="background:${esc(r.color)}"></i><span class="b">${esc(r.name)}</span></span><span class="mini-track"><span style="width:${(r.income / maxInc * 100).toFixed(1)}%;background:${esc(r.color)}"></span></span></span><span class="n">${money(r.income)}</span><span class="n">${money(r.expense)}</span><span class="n b${r.net < 0 ? ' neg' : ''}">${money(r.net)}</span><span class="chev">${ic('chevron-down')}</span></summary>${detail(r.cats, r.items)}</details>`).join('')}
-      ${s.generalExpenses ? `<details class="tnode"><summary class="trow"><span class="cat-cell"><i class="dot" style="background:${GENERAL_COLOR}"></i><span class="b">${t('generalExpenses')}</span></span><span class="n">${dash}</span><span class="n">${money(s.generalExpenses)}</span><span class="n b neg">${money(-s.generalExpenses)}</span><span class="chev">${ic('chevron-down')}</span></summary><div class="tdetail one"><div><h3>${ic('arrow-up-right')} ${t('byItem')}</h3>${s.generalItems.map((i) => `<div class="drow"><span>${esc(i.name ?? t('noItem'))}</span><b>${money(i.amount)}</b></div>`).join('')}</div></div></details>` : ''}
-      <div class="trow tfoot"><span>${t('netProfit')}</span><span class="n">${money(s.totalIncome)}</span><span class="n">${money(s.totalExpenses)}</span><span class="n${s.net < 0 ? ' neg' : ''}">${money(s.net)}</span><span></span></div>
-    </div>` : emptyBox('chart-bar', t('noData'))}
+  const filesSec = (title, rows, act, key, emptyKey) => `<section class="files-sec">
+    <div class="sec-h"><h2>${ic('folders')} ${title}</h2></div>
+    ${rows.length ? '' : `<p class="muted files-empty">${t(emptyKey)}</p>`}
+    <div class="files-grid">${rows.map(fileCard).join('')}${newFileCard(act, key)}</div>
   </section>`;
 
   const pRows = s.byPerson.filter((r) => r.income || r.expense);
@@ -150,21 +149,18 @@ function vDashboard() {
   const recentCard = `<section class="card">
     <div class="card-h"><h2>${ic('history')} ${t('recent')}</h2></div>
     ${recent.length ? `<ul class="feed">${recent.map((x) => {
-    const main = x._k === 'inc' ? (typeOf(x.typeId)?.name || '') : (x.kind === 'general' ? t('kindGeneralShort') : (typeOf(x.typeId)?.name || ''));
-    const subName = x._k === 'inc' ? catOf(x.categoryId)?.name : itemOf(x.itemId)?.name;
-    const extra = [subName, x.details].filter(Boolean).join(' · ');
+    const extra = [branchOf(x.branchId)?.name, x.details].filter(Boolean).join(' · ');
     return `<li><span class="feed-ic ${x._k}">${ic(x._k === 'inc' ? 'arrow-down-left' : 'arrow-up-right')}</span>
-        <div class="feed-main"><div class="feed-t">${esc(main)}${extra ? ` <span class="muted">· ${esc(extra)}</span>` : ''}</div><div class="feed-s"><span dir="ltr">${fmtDate(x.date)}</span>${per(x.personId) ? ` · ${t('by')} ${esc(per(x.personId).name)}` : ''}</div></div>
+        <div class="feed-main"><div class="feed-t">${esc(fileOf(x.fileId)?.name || '')}${extra ? ` <span class="muted">· ${esc(extra)}</span>` : ''}</div><div class="feed-s"><span dir="ltr">${fmtDate(x.date)}</span>${per(x.personId) ? ` · ${t('by')} ${esc(per(x.personId).name)}` : ''}</div></div>
         <div class="feed-a"><span class="sign">${x._k === 'exp' ? '−' : '+'}</span>${money(x.amount)}</div></li>`;
   }).join('')}</ul>` : emptyBox('history', t('noData'))}
   </section>`;
 
   return head(t('navDashboard'), `<button class="btn btn-inc" data-act="addIncome">${ic('plus')}${t('addIncome')}</button><button class="btn btn-exp" data-act="addExpense">${ic('plus')}${t('addExpense')}</button>`)
-    + periodCtl()
-    + (S.data.types.length ? '' : `<section class="card">${emptyBox('category', t('emptyTypes'), `<button class="btn btn-gold" data-act="addType">${ic('plus')}${t('addType')}</button>`)}</section>`)
-    + hero + tiles
+    + periodCtl() + hero
+    + filesSec(t('incomeFiles'), s.incomeFiles, 'addIncomeFile', 'addIncomeFile', 'emptyIncomeFiles')
+    + filesSec(t('expenseFiles'), s.expenseFiles, 'addExpenseFile', 'addExpenseFile', 'emptyExpenseFiles')
     + (hasAny && S.period.mode !== 'day' ? chartCard(s) : '')
-    + typeCard
     + `<div class="grid-2">${recentCard}${perCard}</div>`;
 }
 
@@ -204,98 +200,79 @@ function niceMax(v) {
   return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
 }
 
-// ============ incomes ============
+// ============ one file ============
+function entryRows(list, kind, withFile) {
+  return list.map((x) => `<tr>
+      <td dir="ltr" class="d">${fmtDate(x.date)}</td>
+      ${withFile ? `<td>${fileChip(x.fileId)}</td>` : ''}
+      <td>${esc(branchOf(x.branchId)?.name || '') || dash}</td>
+      <td class="w">${esc(x.details) || dash}</td>
+      <td>${esc(per(x.personId)?.name || '') || dash}</td>
+      <td class="n b">${money(x.amount)}</td>
+      <td class="act">${editDel(kind, x.id)}</td>
+    </tr>`).join('');
+}
+function entryTable(list, kind, withFile) {
+  const total = list.reduce((a, x) => a + x.amount, 0);
+  return `<table class="tbl tbl-list"><thead><tr><th>${t('date')}</th>${withFile ? `<th>${t('file')}</th>` : ''}<th>${t('branch')}</th><th class="w">${t('details')}</th><th>${t('by')}</th><th class="n">${t('amount')}</th><th class="act"></th></tr></thead><tbody>
+    ${entryRows(list, kind, withFile)}
+    </tbody><tfoot><tr><td colspan="${withFile ? 5 : 4}">${t('total')} <span class="muted">(${list.length})</span></td><td class="n">${money(total)}</td><td></td></tr></tfoot></table>`;
+}
+
+function vFile() {
+  const fl = fileOf(S.fileId);
+  const s = summarize(S.data, range(), { fileId: fl.id });
+  const r = s.byFile[0];
+  const inc = fl.kind === 'income';
+  const backIc = dir() === 'rtl' ? 'arrow-right' : 'arrow-left';
+  const branchCard = (side, rows, key) => `<section class="card branch-card ${side}">
+      <div class="card-h"><h2>${ic(side === 'income' ? 'arrow-down-left' : 'arrow-up-right')} ${t(key)}</h2><button class="btn btn-branch btn-sm" data-act="addBranch" data-id="${fl.id}" data-side="${side}">${ic('plus')}${t('addBranch')}</button></div>
+      ${rows.length ? `<ul class="cat-list">${rows.map((b) => `<li><span class="cat-name">${ic('git-branch')} ${esc(b.name ?? t('noBranch'))}</span><span class="n">${money(b.amount)} <span class="muted">(${b.n})</span></span><span class="act">${b.id ? editDel('Branch', b.id) : ''}</span></li>`).join('')}</ul>` : `<p class="muted small type-empty">${t('emptyBranches')}</p>`}
+    </section>`;
+  return `<div class="page-head file-head" style="--c:${esc(fl.color)}">
+      <div class="file-title"><button class="icon-btn back" data-act="nav" data-v="dashboard" title="${t('back')}" aria-label="${t('back')}">${ic(backIc)}</button>
+        <span class="fc-ic lg">${ic('folder-open')}</span>
+        <div><div class="crumb">${t(inc ? 'incomeFiles' : 'expenseFiles')}</div><h1>${esc(fl.name)}</h1></div></div>
+      <div class="head-actions">${inc ? `<button class="btn btn-inc" data-act="addIncome">${ic('plus')}${t('addIncome')}</button>` : ''}<button class="btn btn-exp" data-act="addExpense">${ic('plus')}${t('addExpense')}</button><span class="sep"></span>${editDel('File', fl.id)}</div>
+    </div>`
+    + periodCtl()
+    + (inc ? `<section class="tiles">${tile('k-inc', 'arrow-down-left', t('incomes'), r.income, r.nInc)}${tile('k-exp', 'arrow-up-right', t('expenses'), r.expense, r.nExp)}
+        <div class="tile k-net${r.net < 0 ? ' neg' : ''}"><div class="tile-ic">${ic('scale')}</div><div><div class="tile-l">${t('remaining')}</div><div class="tile-v">${money(r.net)}</div><div class="tile-s">${esc(periodLabel(S.period))}</div></div></div></section>`
+      : `<section class="tiles one">${tile('k-exp', 'arrow-up-right', t('total'), r.expense, r.nExp)}</section>`)
+    + (inc ? `<div class="grid-2 even">${branchCard('income', r.incBranches, 'incomeBranches')}${branchCard('expense', r.expBranches, 'expenseBranches')}</div>` : branchCard('expense', r.expBranches, 'expenseBranches'))
+    + (inc ? `<h2 class="list-h inc">${ic('arrow-down-left')} ${t('incomes')}</h2>` + (s.incomes.length ? `<section class="card card-flush">${entryTable(s.incomes, 'Income', false)}</section>` : `<section class="card">${emptyBox('arrow-down-left', t('emptyIncomes'))}</section>`) : '')
+    + `<h2 class="list-h exp">${ic('arrow-up-right')} ${t('expenses')}</h2>` + (s.expenses.length ? `<section class="card card-flush">${entryTable(s.expenses, 'Expense', false)}</section>` : `<section class="card">${emptyBox('arrow-up-right', t('emptyExpenses'))}</section>`);
+}
+
+// ============ all incomes / all expenses ============
 function opts(list, sel, allLabel) {
   return `<option value="">${allLabel}</option>` + list.map((x) => `<option value="${x.id}"${sel === x.id ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
 }
-const typeChip = (id) => `<span class="chip"><i class="dot" style="background:${esc(typeOf(id)?.color || '#999')}"></i>${esc(typeOf(id)?.name || t('unspecified'))}</span>`;
+const fileChip = (id) => `<span class="chip"><i class="dot" style="background:${esc(fileOf(id)?.color || '#999')}"></i>${esc(fileOf(id)?.name || t('unspecified'))}</span>`;
 
-function vIncomes() {
-  const f = S.fInc;
-  return head(t('navIncomes'), `<button class="btn btn-inc" data-act="addIncome">${ic('plus')}${t('addIncome')}</button>`)
+function listView(kind) {
+  const inc = kind === 'inc';
+  const f = inc ? S.fInc : S.fExp;
+  const files = inc ? filesOf('income') : S.data.files;
+  return head(t(inc ? 'navIncomes' : 'navExpenses'), `<button class="btn ${inc ? 'btn-inc' : 'btn-exp'}" data-act="${inc ? 'addIncome' : 'addExpense'}">${ic('plus')}${t(inc ? 'addIncome' : 'addExpense')}</button>`)
     + periodCtl()
     + `<div class="toolbar">
-      <div class="search">${ic('search')}<input class="inp" data-in="incQ" placeholder="${t('search')}" value="${esc(f.q)}"></div>
-      <select class="inp" data-ch="incType" aria-label="${t('incomeType')}">${opts(S.data.types, f.typeId, t('allTypes'))}</select>
-      <select class="inp" data-ch="incCat" aria-label="${t('category')}"${f.typeId ? '' : ' disabled'}>${opts(catsOf(f.typeId), f.categoryId, t('allCategories'))}</select>
-      <select class="inp" data-ch="incPer" aria-label="${t('by')}">${opts(S.data.people, f.personId, t('allPeople'))}</select>
-    </div><div id="list">${incomesList()}</div>`;
+      <div class="search">${ic('search')}<input class="inp" data-in="${kind}Q" placeholder="${t('search')}" value="${esc(f.q)}"></div>
+      <select class="inp" data-ch="${kind}File" aria-label="${t('file')}">${opts(files, f.fileId, t('allFiles'))}</select>
+      <select class="inp" data-ch="${kind}Branch" aria-label="${t('branch')}"${f.fileId ? '' : ' disabled'}>${opts(branchesOf(f.fileId, inc ? 'income' : 'expense'), f.branchId, t('allBranches'))}</select>
+      <select class="inp" data-ch="${kind}Per" aria-label="${t('by')}">${opts(S.data.people, f.personId, t('allPeople'))}</select>
+    </div><div id="list">${listBody(kind)}</div>`;
 }
-
-function incomesList() {
-  const list = filterIncomes(S.data, range(), S.fInc);
-  if (!list.length) return `<section class="card">${emptyBox('arrow-down-left', t('emptyIncomes'))}</section>`;
-  const total = list.reduce((a, x) => a + x.amount, 0);
-  return `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('date')}</th><th>${t('incomeType')}</th><th>${t('category')}</th><th class="w">${t('details')}</th><th>${t('by')}</th><th class="n">${t('amount')}</th><th class="act"></th></tr></thead><tbody>
-    ${list.map((x) => `<tr>
-      <td dir="ltr" class="d">${fmtDate(x.date)}</td>
-      <td>${typeChip(x.typeId)}</td>
-      <td>${esc(catOf(x.categoryId)?.name || '') || dash}</td>
-      <td class="w">${esc(x.details) || dash}</td>
-      <td>${esc(per(x.personId)?.name || '') || dash}</td>
-      <td class="n b">${money(x.amount)}</td>
-      <td class="act"><button class="icon-btn" data-act="editIncome" data-id="${x.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delIncome" data-id="${x.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td>
-    </tr>`).join('')}
-    </tbody><tfoot><tr><td colspan="5">${t('total')} <span class="muted">(${list.length})</span></td><td class="n">${money(total)}</td><td></td></tr></tfoot></table></section>`;
+function listBody(kind) {
+  const inc = kind === 'inc';
+  const list = inc ? filterIncomes(S.data, range(), S.fInc) : filterExpenses(S.data, range(), S.fExp);
+  if (!list.length) return `<section class="card">${emptyBox(inc ? 'arrow-down-left' : 'arrow-up-right', t(inc ? 'emptyIncomes' : 'emptyExpenses'))}</section>`;
+  return `<section class="card card-flush">${entryTable(list, inc ? 'Income' : 'Expense', true)}</section>`;
 }
+const vIncomes = () => listView('inc');
+const vExpenses = () => listView('exp');
 
-// ============ expenses ============
-function vExpenses() {
-  const f = S.fExp;
-  return head(t('navExpenses'), `<button class="btn btn-exp" data-act="addExpense">${ic('plus')}${t('addExpense')}</button>`)
-    + periodCtl()
-    + `<div class="toolbar">
-      <div class="search">${ic('search')}<input class="inp" data-in="expQ" placeholder="${t('search')}" value="${esc(f.q)}"></div>
-      <select class="inp" data-ch="expKind" aria-label="${t('kind')}"><option value="">${t('allKinds')}</option><option value="type"${f.kind === 'type' ? ' selected' : ''}>${t('kindType')}</option><option value="general"${f.kind === 'general' ? ' selected' : ''}>${t('kindGeneral')}</option></select>
-      <select class="inp" data-ch="expType" aria-label="${t('incomeType')}">${opts(S.data.types, f.typeId, t('allTypes'))}</select>
-      <select class="inp" data-ch="expItem" aria-label="${t('item')}">${opts(S.data.items, f.itemId, t('allItems'))}</select>
-      <select class="inp" data-ch="expPer" aria-label="${t('by')}">${opts(S.data.people, f.personId, t('allPeople'))}</select>
-    </div><div id="list">${expensesList()}</div>`;
-}
-
-function expensesList() {
-  const list = filterExpenses(S.data, range(), S.fExp);
-  if (!list.length) return `<section class="card">${emptyBox('arrow-up-right', t('emptyExpenses'))}</section>`;
-  const total = list.reduce((a, x) => a + x.amount, 0);
-  return `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('date')}</th><th>${t('incomeType')}</th><th>${t('item')}</th><th class="w">${t('details')}</th><th>${t('by')}</th><th class="n">${t('amount')}</th><th class="act"></th></tr></thead><tbody>
-    ${list.map((x) => `<tr>
-      <td dir="ltr" class="d">${fmtDate(x.date)}</td>
-      <td>${x.kind === 'general' ? `<span class="chip chip-priv">${ic('wallet')}${t('kindGeneralShort')}</span>` : typeChip(x.typeId)}</td>
-      <td>${esc(itemOf(x.itemId)?.name || '') || dash}</td>
-      <td class="w">${esc(x.details) || dash}</td>
-      <td>${esc(per(x.personId)?.name || '') || dash}</td>
-      <td class="n b">${money(x.amount)}</td>
-      <td class="act"><button class="icon-btn" data-act="editExpense" data-id="${x.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delExpense" data-id="${x.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td>
-    </tr>`).join('')}
-    </tbody><tfoot><tr><td colspan="5">${t('total')} <span class="muted">(${list.length})</span></td><td class="n">${money(total)}</td><td></td></tr></tfoot></table></section>`;
-}
-
-// ============ types & categories, items, people ============
-function vTypes() {
-  const s = summarize(S.data, null);
-  const addBtn = `<button class="btn btn-primary" data-act="addType">${ic('plus')}${t('addType')}</button>`;
-  if (!S.data.types.length) return head(t('navTypes'), addBtn) + `<section class="card">${emptyBox('category', t('emptyTypes'), addBtn)}</section>`;
-  return head(t('navTypes'), addBtn) + s.byType.map((r) => `<section class="card type-card" style="--c:${esc(r.color)}">
-      <div class="type-h">
-        <div class="cat-cell"><i class="dot dot-lg" style="background:${esc(r.color)}"></i><h2>${esc(r.name)}</h2></div>
-        <div class="type-nums"><span>${t('incomes')} <b>${money(r.income)}</b></span><span>${t('expenses')} <b>${money(r.expense)}</b></span><span>${t('remaining')} <b class="${r.net < 0 ? 'neg' : ''}">${money(r.net)}</b></span></div>
-        <div class="type-act"><button class="btn btn-ghost btn-sm" data-act="addCategory" data-id="${r.id}">${ic('plus')}${t('addCategory')}</button><button class="icon-btn" data-act="editType" data-id="${r.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delType" data-id="${r.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></div>
-      </div>
-      ${r.cats.length ? `<ul class="cat-list">${r.cats.map((c) => `<li><span class="cat-name">${ic('tag')} ${esc(c.name ?? t('noCategory'))}</span><span class="n">${money(c.income)} <span class="muted">(${c.n})</span></span><span class="act">${c.id ? `<button class="icon-btn" data-act="editCategory" data-id="${c.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delCategory" data-id="${c.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button>` : ''}</span></li>`).join('')}</ul>` : `<p class="muted small type-empty">${t('emptyCategories')}</p>`}
-    </section>`).join('') + `<p class="note">${ic('info-circle')} ${t('pAll')}</p>`;
-}
-
-function vItems() {
-  const s = summarize(S.data, null);
-  const addBtn = `<button class="btn btn-primary" data-act="addItem">${ic('plus')}${t('addItem')}</button>`;
-  if (!S.data.items.length) return head(t('navItems'), addBtn) + `<section class="card">${emptyBox('list-details', t('emptyItems'), addBtn)}</section>`;
-  const got = Object.fromEntries(s.byItem.map((r) => [r.id, r]));
-  return head(t('navItems'), addBtn) + `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('item')}</th><th class="n">${t('forTypes')}</th><th class="n">${t('general')}</th><th class="n">${t('total')}</th><th class="act"></th></tr></thead><tbody>
-    ${S.data.items.map((it) => { const r = got[it.id] || { type: 0, general: 0, amount: 0, n: 0 }; return `<tr><td><div class="cat-cell"><span class="avatar">${ic('receipt-2')}</span><span class="b">${esc(it.name)}</span></div></td><td class="n">${money(r.type)}</td><td class="n">${money(r.general)}</td><td class="n b">${money(r.amount)} <span class="muted">(${r.n})</span></td>
-      <td class="act"><button class="icon-btn" data-act="editItem" data-id="${it.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delItem" data-id="${it.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td></tr>`; }).join('')}
-    </tbody></table></section><p class="note">${ic('info-circle')} ${t('pAll')}</p>`;
-}
-
+// ============ people ============
 function vPeople() {
   const s = summarize(S.data, null);
   const addBtn = `<button class="btn btn-primary" data-act="addPerson">${ic('plus')}${t('addPerson')}</button>`;
@@ -303,7 +280,7 @@ function vPeople() {
   return head(t('navPeople'), addBtn) + `<section class="card card-flush"><table class="tbl tbl-list"><thead><tr><th>${t('name')}</th><th class="n">${t('broughtIncome')}</th><th class="n">${t('paidExpenses')}</th><th class="act"></th></tr></thead><tbody>
     ${s.byPerson.map((r) => `<tr><td><div class="cat-cell"><span class="avatar">${ic('user')}</span><span class="b">${esc(r.name)}</span></div></td>
       <td class="n">${money(r.income)} <span class="muted">(${r.nInc})</span></td><td class="n">${money(r.expense)} <span class="muted">(${r.nExp})</span></td>
-      <td class="act"><button class="icon-btn" data-act="editPerson" data-id="${r.id}" title="${t('edit')}" aria-label="${t('edit')}">${ic('pencil')}</button><button class="icon-btn danger" data-act="delPerson" data-id="${r.id}" title="${t('del')}" aria-label="${t('del')}">${ic('trash')}</button></td></tr>`).join('')}
+      <td class="act">${editDel('Person', r.id)}</td></tr>`).join('')}
     </tbody></table></section><p class="note">${ic('info-circle')} ${t('pAll')}</p>`;
 }
 
@@ -315,14 +292,13 @@ function reportDoc() {
 }
 
 function vReports() {
-  const secs = [['summary', 'secSummary'], ['byType', 'secByType'], ['byItem', 'secByItem'], ['byPerson', 'secByPerson'], ['incomes', 'secIncomes'], ['expenses', 'secExpenses']];
+  const secs = [['summary', 'secSummary'], ['files', 'secFiles'], ['byPerson', 'secByPerson'], ['incomes', 'secIncomes'], ['expenses', 'secExpenses']];
   return head(t('navReports'), `<button class="btn btn-ghost" data-act="printReport">${ic('printer')}${t('print')}</button><button class="btn btn-gold" data-act="pdfReport">${ic('file-type-pdf')}${t('savePdf')}</button>`)
     + periodCtl()
     + `<div class="report-layout">
       <aside class="card report-opts">
         <h2>${ic('filter')} ${t('filterLabel')}</h2>
-        <label class="fld"><span>${t('incomeType')}</span><select class="inp" data-ch="repType">${opts(S.data.types, S.rep.typeId, t('allTypes'))}</select></label>
-        <label class="fld"><span>${t('category')}</span><select class="inp" data-ch="repCat"${S.rep.typeId ? '' : ' disabled'}>${opts(catsOf(S.rep.typeId), S.rep.categoryId, t('allCategories'))}</select></label>
+        <label class="fld"><span>${t('file')}</span><select class="inp" data-ch="repFile">${opts(S.data.files, S.rep.fileId, t('allFiles'))}</select></label>
         <label class="fld"><span>${t('by')}</span><select class="inp" data-ch="repPer">${opts(S.data.people, S.rep.personId, t('allPeople'))}</select></label>
         <h2>${ic('list-check')} ${t('reportOptions')}</h2>
         ${secs.map(([k, key]) => `<label class="check"><input type="checkbox" data-ch="repSec" data-v="${k}"${S.rep.sec[k] ? ' checked' : ''}><span>${t(key)}</span></label>`).join('')}
@@ -492,25 +468,16 @@ function syncPick(form) {
   });
 }
 const optList = (list, selected) => list.map((x) => `<option value="${x.id}"${selected === x.id ? ' selected' : ''}>${esc(x.name)}</option>`).join('');
-const typeOptions = (selected) => (S.data.types.length ? '' : '<option value="" disabled selected hidden></option>') + optList(S.data.types, selected);
-const catOptions = (typeId, selected) => `<option value="">${t('noCategory')}</option>` + optList(catsOf(typeId), selected);
+const branchOptions = (fileId, side, selected) => `<option value="">${t('noBranch')}</option>` + optList(branchesOf(fileId, side), selected);
 const personOptions = (selected) => `<option value="">${t('unspecified')}</option>` + optList(S.data.people, selected);
-// Items already used with the chosen type come first.
-function itemOptions(typeId, selected) {
-  const used = {};
-  for (const e of S.data.expenses) if (e.itemId && (typeId ? e.typeId === typeId : e.kind === 'general')) used[e.itemId] = (used[e.itemId] || 0) + 1;
-  const list = [...S.data.items].sort((a, b) => (used[b.id] || 0) - (used[a.id] || 0));
-  return `<option value="">${t('noItem')}</option>` + optList(list, selected);
-}
 function setOptions(sel, html) {
   sel.innerHTML = html + `<option value="__new">${sel.querySelector('option[value="__new"]').textContent}</option>`;
 }
-// Returns the chosen id, creating the entry when "+ new" was used. `null` means a new name is missing.
+// Returns the chosen id, creating the entry when "+ new" was used.
 function resolvePick(fd, name, list, make, same = () => true) {
   const v = fd.get(name);
   if (v !== '__new') return v || '';
   const nm = (fd.get(name + 'New') || '').trim();
-  if (!nm) return null;
   const hit = list.find((x) => x.name.trim() === nm && same(x));
   if (hit) return hit.id;
   const item = { id: uid(), name: nm, ...make() };
@@ -524,24 +491,34 @@ function amountField(value) {
 }
 const saveLabel = () => `${ic('check')}${t('save')}`;
 
-function incomeForm(id) {
-  const x = id ? S.data.incomes.find((i) => i.id === id) : null;
+// One form for both sides. `side` is 'income' or 'expense'.
+function entryForm(side, id) {
+  const inc = side === 'income';
+  const listKey = inc ? 'incomes' : 'expenses';
+  const x = id ? S.data[listKey].find((i) => i.id === id) : null;
   const st = S.data.settings;
-  const v = x || { amount: 0, typeId: S.fInc.typeId || st.lastIncType || S.data.types[0]?.id || '', categoryId: S.fInc.categoryId || '', personId: st.lastIncPerson && per(st.lastIncPerson) ? st.lastIncPerson : '', date: S.period.mode === 'day' ? S.period.day : todayStr(), details: '' };
-  if (!typeOf(v.typeId)) v.typeId = S.data.types[0]?.id || '';
-  if (catOf(v.categoryId)?.typeId !== v.typeId) v.categoryId = '';
+  const choices = inc ? filesOf('income') : S.data.files;
+  if (!choices.length) return fileForm(inc ? 'income' : 'expense', null, t(inc ? 'needIncomeFile' : 'needFile'));
+  const filt = inc ? S.fInc : S.fExp;
+  const lastFile = inc ? st.lastIncFile : st.lastExpFile, lastPer = inc ? st.lastIncPerson : st.lastExpPerson;
+  const pickFile = [S.view === 'file' ? S.fileId : '', S.view === (inc ? 'incomes' : 'expenses') ? filt.fileId : '', lastFile, choices[0].id].find((f) => choices.some((c) => c.id === f));
+  const v = x || { amount: 0, fileId: pickFile, branchId: '', personId: lastPer && per(lastPer) ? lastPer : '', date: S.period.mode === 'day' ? S.period.day : todayStr(), details: '' };
+  if (!choices.some((c) => c.id === v.fileId)) v.fileId = choices[0].id;
+  if (branchOf(v.branchId)?.fileId !== v.fileId) v.branchId = '';
+  const fileOpts = inc ? optList(choices, v.fileId)
+    : [['income', 'incomeFiles'], ['expense', 'expenseFiles']].map(([k, key]) => (filesOf(k).length ? `<optgroup label="${t(key)}">${optList(filesOf(k), v.fileId)}</optgroup>` : '')).join('');
   openModal({
-    title: x ? t('editIncome') : t('addIncome'), icon: 'arrow-down-left', submit: saveLabel(), submitCls: 'btn-inc',
+    title: t((x ? 'edit' : 'add') + (inc ? 'Income' : 'Expense')), icon: inc ? 'arrow-down-left' : 'arrow-up-right', submit: saveLabel(), submitCls: inc ? 'btn-inc' : 'btn-exp',
     body: `<div class="form-grid">
       ${amountField(v.amount)}
       <label class="fld"><span>${t('date')}</span><input class="inp" type="date" name="date" value="${v.date}"><div class="err" data-err="date"></div></label>
-      <label class="fld"><span>${t('incomeType')}</span>${pick('typeId', typeOptions(v.typeId), 'newType', 'newTypeName')}<div class="err" data-err="typeId"></div></label>
-      <label class="fld"><span>${t('category')}</span>${pick('categoryId', catOptions(v.typeId, v.categoryId), 'newCategory', 'newCategoryName')}<div class="err" data-err="categoryId"></div></label>
+      <label class="fld"><span>${t('file')}</span><select class="inp" name="fileId">${fileOpts}</select><div class="err" data-err="fileId"></div></label>
+      <label class="fld"><span>${t('branch')}</span>${pick('branchId', branchOptions(v.fileId, side, v.branchId), 'newBranch', 'newBranchName')}<div class="err" data-err="branchId"></div></label>
       <label class="fld span-2"><span>${t('by')}</span>${pick('personId', personOptions(v.personId), 'newPerson', 'newPersonName')}<div class="err" data-err="personId"></div></label>
       <label class="fld span-2"><span>${t('details')}</span><textarea class="inp" name="details" rows="3" placeholder="${t('detailsHint')}">${esc(v.details)}</textarea></label>
     </div>`,
     onChange: (form, e) => {
-      if (e && e.target.name === 'typeId') setOptions(form.elements.categoryId, catOptions(e.target.value, ''));
+      if (e && e.target.name === 'fileId') setOptions(form.elements.branchId, branchOptions(e.target.value, side, ''));
       syncPick(form);
     },
     onSubmit: (form) => {
@@ -549,92 +526,47 @@ function incomeForm(id) {
       const amount = parseAmount(fd.get('amount'));
       let ok = fieldErr('amount', amount > 0 ? '' : t('errAmount'));
       ok = fieldErr('date', fd.get('date') ? '' : t('errDate')) && ok;
-      ok = fieldErr('typeId', !fd.get('typeId') || missingNew(fd, 'typeId') ? t('errType') : '') && ok;
-      ok = fieldErr('categoryId', missingNew(fd, 'categoryId') ? t('errName') : '') && ok;
+      ok = fieldErr('fileId', fd.get('fileId') ? '' : t('errFile')) && ok;
+      ok = fieldErr('branchId', missingNew(fd, 'branchId') ? t('errName') : '') && ok;
       ok = fieldErr('personId', missingNew(fd, 'personId') ? t('errName') : '') && ok;
       if (!ok) return;
-      const typeId = resolvePick(fd, 'typeId', S.data.types, () => ({ color: COLORS[S.data.types.length % COLORS.length] }));
-      const categoryId = resolvePick(fd, 'categoryId', S.data.categories, () => ({ typeId }), (c) => c.typeId === typeId);
-      const rec = { amount, date: fd.get('date'), typeId, categoryId, personId: resolvePick(fd, 'personId', S.data.people, () => ({})), details: (fd.get('details') || '').trim() };
-      if (x) Object.assign(x, rec); else S.data.incomes.push({ id: uid(), createdAt: new Date().toISOString(), ...rec });
-      st.lastIncPerson = rec.personId; st.lastIncType = rec.typeId;
+      const fileId = fd.get('fileId');
+      const rec = {
+        amount, date: fd.get('date'), fileId,
+        branchId: resolvePick(fd, 'branchId', S.data.branches, () => ({ fileId, side }), (b) => b.fileId === fileId && b.side === side),
+        personId: resolvePick(fd, 'personId', S.data.people, () => ({})), details: (fd.get('details') || '').trim(),
+      };
+      if (x) Object.assign(x, rec); else S.data[listKey].push({ id: uid(), createdAt: new Date().toISOString(), ...rec });
+      if (inc) { st.lastIncPerson = rec.personId; st.lastIncFile = fileId; } else { st.lastExpPerson = rec.personId; st.lastExpFile = fileId; }
       finish(form);
     },
   });
   syncPick($('#modal-root form'));
 }
 
-function expenseForm(id) {
-  const x = id ? S.data.expenses.find((i) => i.id === id) : null;
-  const st = S.data.settings;
-  const v = x || {
-    amount: 0, kind: S.fExp.kind || 'type', typeId: S.fExp.typeId || st.lastExpType || S.data.types[0]?.id || '', itemId: S.fExp.itemId || '',
-    personId: st.lastExpPerson && per(st.lastExpPerson) ? st.lastExpPerson : '', date: S.period.mode === 'day' ? S.period.day : todayStr(), details: '',
-  };
-  if (!typeOf(v.typeId)) v.typeId = S.data.types[0]?.id || '';
-  const showType = (form) => { const k = form.elements.kind.value; form.querySelectorAll('[data-only="type"]').forEach((el) => { el.hidden = k !== 'type'; }); };
-  openModal({
-    title: x ? t('editExpense') : t('addExpense'), icon: 'arrow-up-right', submit: saveLabel(), submitCls: 'btn-exp',
-    body: `<div class="form-grid">
-      <div class="fld span-2"><span>${t('kind')}</span><div class="seg seg-full">
-        <label class="seg-btn"><input type="radio" name="kind" value="type"${v.kind === 'type' ? ' checked' : ''}>${ic('category')}${t('kindType')}</label>
-        <label class="seg-btn"><input type="radio" name="kind" value="general"${v.kind === 'general' ? ' checked' : ''}>${ic('wallet')}${t('kindGeneral')}</label></div></div>
-      ${amountField(v.amount)}
-      <label class="fld"><span>${t('date')}</span><input class="inp" type="date" name="date" value="${v.date}"><div class="err" data-err="date"></div></label>
-      <label class="fld" data-only="type"><span>${t('incomeType')}</span>${pick('typeId', typeOptions(v.typeId), 'newType', 'newTypeName')}<div class="err" data-err="typeId"></div></label>
-      <label class="fld"><span>${t('item')}</span>${pick('itemId', itemOptions(v.kind === 'type' ? v.typeId : '', v.itemId), 'newItem', 'newItemName')}<div class="err" data-err="itemId"></div></label>
-      <label class="fld span-2"><span>${t('by')}</span>${pick('personId', personOptions(v.personId), 'newPerson', 'newPersonName')}<div class="err" data-err="personId"></div></label>
-      <label class="fld span-2"><span>${t('details')}</span><textarea class="inp" name="details" rows="3" placeholder="${t('detailsHint')}">${esc(v.details)}</textarea></label>
-    </div>`,
-    onChange: (form, e) => {
-      const n = e && e.target.name;
-      if (n === 'typeId' || n === 'kind') {
-        const keep = form.elements.itemId.value;
-        setOptions(form.elements.itemId, itemOptions(form.elements.kind.value === 'type' ? form.elements.typeId.value : '', keep));
-      }
-      showType(form);
-      syncPick(form);
-    },
-    onSubmit: (form) => {
-      const fd = new FormData(form);
-      const kind = fd.get('kind');
-      const amount = parseAmount(fd.get('amount'));
-      let ok = fieldErr('amount', amount > 0 ? '' : t('errAmount'));
-      ok = fieldErr('date', fd.get('date') ? '' : t('errDate')) && ok;
-      if (kind === 'type') ok = fieldErr('typeId', !fd.get('typeId') || missingNew(fd, 'typeId') ? t('errType') : '') && ok;
-      ok = fieldErr('itemId', missingNew(fd, 'itemId') ? t('errName') : '') && ok;
-      ok = fieldErr('personId', missingNew(fd, 'personId') ? t('errName') : '') && ok;
-      if (!ok) return;
-      const rec = {
-        kind, amount, date: fd.get('date'),
-        typeId: kind === 'type' ? resolvePick(fd, 'typeId', S.data.types, () => ({ color: COLORS[S.data.types.length % COLORS.length] })) : '',
-        itemId: resolvePick(fd, 'itemId', S.data.items, () => ({})),
-        personId: resolvePick(fd, 'personId', S.data.people, () => ({})), details: (fd.get('details') || '').trim(),
-      };
-      if (x) Object.assign(x, rec); else S.data.expenses.push({ id: uid(), createdAt: new Date().toISOString(), ...rec });
-      st.lastExpPerson = rec.personId; if (rec.typeId) st.lastExpType = rec.typeId;
-      finish(form);
-    },
-  });
-  const form = $('#modal-root form');
-  showType(form);
-  syncPick(form);
-}
-
-function nameForm({ title, icon, list, entry, withColor, same = () => true, make = () => ({}) }) {
+function nameForm({ title, icon, list, entry, withColor, note, same = () => true, make = () => ({}), after }) {
   const color = entry?.color || COLORS[list.length % COLORS.length];
   openModal({
     title, icon, submit: saveLabel(),
-    body: `<label class="fld"><span>${t('name')}</span><input class="inp" name="name" value="${esc(entry?.name || '')}" autofocus><div class="err" data-err="name"></div></label>
+    body: `${note ? `<p class="note">${ic('info-circle')} ${note}</p>` : ''}<label class="fld"><span>${t('name')}</span><input class="inp" name="name" value="${esc(entry?.name || '')}" autofocus><div class="err" data-err="name"></div></label>
       ${withColor ? `<div class="fld"><span>${t('color')}</span><div class="swatches">${COLORS.map((c) => `<label class="swatch" style="--c:${c}"><input type="radio" name="color" value="${c}"${c === color ? ' checked' : ''}><i></i></label>`).join('')}</div></div>` : ''}`,
     onSubmit: (form) => {
       const fd = new FormData(form);
       const name = (fd.get('name') || '').trim();
       if (!fieldErr('name', name ? '' : t('errName'))) return;
       if (list.some((c) => c.name.trim() === name && c !== entry && same(c))) return fieldErr('name', t('errExists'));
-      if (entry) { entry.name = name; if (withColor) entry.color = fd.get('color'); } else list.push({ id: uid(), name, ...(withColor ? { color: fd.get('color') } : {}), ...make() });
+      let made = entry;
+      if (entry) { entry.name = name; if (withColor) entry.color = fd.get('color'); } else { made = { id: uid(), name, ...(withColor ? { color: fd.get('color') } : {}), ...make() }; list.push(made); }
+      if (after) after(made);
       finish(form);
     },
+  });
+}
+function fileForm(kind, entry, note) {
+  nameForm({
+    title: entry ? t('editFile') : t(kind === 'income' ? 'addIncomeFile' : 'addExpenseFile'), icon: 'folder', list: S.data.files, entry, withColor: true, note,
+    same: (f) => f.kind === (entry ? entry.kind : kind), make: () => ({ kind }),
+    after: (f) => { if (!entry) { S.view = 'file'; S.fileId = f.id; document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('on', b.dataset.v === 'dashboard')); } },
   });
 }
 
@@ -668,43 +600,39 @@ function passwordForm(mode) {
 
 // ============ actions ============
 const dropWhere = (key, id) => { S.data[key] = S.data[key].filter((x) => x.id !== id); };
+const usedBy = (field, id) => S.data.incomes.some((x) => x[field] === id) || S.data.expenses.some((x) => x[field] === id);
 const ACT = {
   nav: (el) => go(el.dataset.v),
+  openFile: (el) => go('file', el.dataset.id),
   pmode: (el) => { S.period.mode = el.dataset.v; renderView(); },
   pstep: (el) => { S.period = shiftPeriod(S.period, Number(el.dataset.v)); renderView(); },
   ptoday: () => { S.period.day = todayStr(); renderView(); },
-  addIncome: () => incomeForm(),
-  editIncome: (el) => incomeForm(el.dataset.id),
+  addIncome: () => entryForm('income'),
+  editIncome: (el) => entryForm('income', el.dataset.id),
   delIncome: (el) => confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('incomes', el.dataset.id); removed(); }),
-  addExpense: () => expenseForm(),
-  editExpense: (el) => expenseForm(el.dataset.id),
+  addExpense: () => entryForm('expense'),
+  editExpense: (el) => entryForm('expense', el.dataset.id),
   delExpense: (el) => confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('expenses', el.dataset.id); removed(); }),
-  addType: () => nameForm({ title: t('addType'), icon: 'category', list: S.data.types, withColor: true }),
-  editType: (el) => nameForm({ title: t('editType'), icon: 'category', list: S.data.types, entry: typeOf(el.dataset.id), withColor: true }),
-  delType: (el) => {
+  addIncomeFile: () => fileForm('income'),
+  addExpenseFile: () => fileForm('expense'),
+  editFile: (el) => fileForm(null, fileOf(el.dataset.id)),
+  delFile: (el) => {
     const id = el.dataset.id;
-    if (S.data.incomes.some((x) => x.typeId === id) || S.data.expenses.some((x) => x.typeId === id)) return infoBox(t('del'), t('inUse'));
-    confirmBox(t('confirmDeleteType'), t('yesDelete'), () => { dropWhere('types', id); S.data.categories = S.data.categories.filter((c) => c.typeId !== id); removed(); });
+    if (usedBy('fileId', id)) return infoBox(t('del'), t('inUse'));
+    confirmBox(t('confirmDeleteFile'), t('yesDelete'), () => { dropWhere('files', id); S.data.branches = S.data.branches.filter((b) => b.fileId !== id); S.view = 'dashboard'; renderShell(); removed(); });
   },
-  addCategory: (el) => { const typeId = el.dataset.id; nameForm({ title: `${t('addCategory')} — ${typeOf(typeId)?.name || ''}`, icon: 'tag', list: S.data.categories, same: (c) => c.typeId === typeId, make: () => ({ typeId }) }); },
-  editCategory: (el) => { const c = catOf(el.dataset.id); nameForm({ title: t('editCategory'), icon: 'tag', list: S.data.categories, entry: c, same: (o) => o.typeId === c.typeId }); },
-  delCategory: (el) => {
+  addBranch: (el) => { const fileId = el.dataset.id, side = el.dataset.side; nameForm({ title: t('addBranch'), icon: 'git-branch', list: S.data.branches, same: (b) => b.fileId === fileId && b.side === side, make: () => ({ fileId, side }) }); },
+  editBranch: (el) => { const b = branchOf(el.dataset.id); nameForm({ title: t('editBranch'), icon: 'git-branch', list: S.data.branches, entry: b, same: (o) => o.fileId === b.fileId && o.side === b.side }); },
+  delBranch: (el) => {
     const id = el.dataset.id;
-    if (S.data.incomes.some((x) => x.categoryId === id)) return infoBox(t('del'), t('inUse'));
-    confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('categories', id); removed(); });
-  },
-  addItem: () => nameForm({ title: t('addItem'), icon: 'list-details', list: S.data.items }),
-  editItem: (el) => nameForm({ title: t('editItem'), icon: 'list-details', list: S.data.items, entry: itemOf(el.dataset.id) }),
-  delItem: (el) => {
-    const id = el.dataset.id;
-    if (S.data.expenses.some((x) => x.itemId === id)) return infoBox(t('del'), t('inUse'));
-    confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('items', id); removed(); });
+    if (usedBy('branchId', id)) return infoBox(t('del'), t('inUse'));
+    confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('branches', id); removed(); });
   },
   addPerson: () => nameForm({ title: t('addPerson'), icon: 'user', list: S.data.people }),
   editPerson: (el) => nameForm({ title: t('editPerson'), icon: 'user', list: S.data.people, entry: per(el.dataset.id) }),
   delPerson: (el) => {
     const id = el.dataset.id;
-    if (S.data.incomes.some((x) => x.personId === id) || S.data.expenses.some((x) => x.personId === id)) return infoBox(t('del'), t('inUse'));
+    if (usedBy('personId', id)) return infoBox(t('del'), t('inUse'));
     confirmBox(t('confirmDelete'), t('yesDelete'), () => { dropWhere('people', id); removed(); });
   },
   closeModal,
@@ -720,7 +648,7 @@ const ACT = {
   backupImport: async () => {
     const r = await api.backupImport();
     if (!r || (!r.ok && !r.error)) return;
-    const d = r.ok ? normalize(r.data) : null;
+    const d = r.ok ? normalize(r.data, t('generalFileName')) : null;
     if (!d) { play('error'); return infoBox(t('backupImport'), t('badFile')); }
     confirmBox(t('restoreConfirm'), t('yesRestore'), () => { S.data = d; persist(); renderShell(); play('save'); toast(t('restored')); });
   },
@@ -761,12 +689,12 @@ document.addEventListener('keydown', (e) => {
 });
 
 // Press feedback: a ripple from the pointer position, and a short sound.
-const PRESSABLE = '.btn, .icon-btn, .seg-btn, .lang-btn, .nav-item, .credit, .swatch, .tnode > summary';
+const PRESSABLE = '.btn, .icon-btn, .seg-btn, .lang-btn, .nav-item, .credit, .swatch, .file-card';
 document.addEventListener('pointerdown', (e) => {
   const el = e.target.closest(PRESSABLE);
   if (!el || el.disabled) return;
   play(el.matches('.nav-item, .credit') ? 'nav' : 'click');
-  if (!el.matches('.btn, .icon-btn, .seg-btn, .lang-btn')) return;
+  if (!el.matches('.btn, .icon-btn, .seg-btn, .lang-btn, .file-card')) return;
   const r = el.getBoundingClientRect();
   const size = Math.max(r.width, r.height) * 2.2;
   const dot = document.createElement('span');
@@ -776,9 +704,25 @@ document.addEventListener('pointerdown', (e) => {
   dot.addEventListener('animationend', () => dot.remove());
 });
 
+// Wraps the text of every button so it can roll on hover (see .lbl in the styles).
+function decorate(root) {
+  root.querySelectorAll('.btn:not([data-d])').forEach((b) => {
+    b.dataset.d = '1';
+    [...b.childNodes].forEach((n) => {
+      if (n.nodeType !== 3 || !n.textContent.trim()) return;
+      const txt = n.textContent.trim();
+      const w = document.createElement('span');
+      w.className = 'lbl'; w.dataset.t = txt;
+      const inner = document.createElement('span'); inner.textContent = txt;
+      w.appendChild(inner); n.replaceWith(w);
+    });
+  });
+}
+new MutationObserver((muts) => { for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) decorate(n.matches && n.matches('.btn') ? n.parentNode : n); }).observe(document.body, { childList: true, subtree: true });
+
 const refreshList = () => {
   const el = $('#list');
-  if (el) el.innerHTML = S.view === 'incomes' ? incomesList() : expensesList();
+  if (el) el.innerHTML = listBody(S.view === 'incomes' ? 'inc' : 'exp');
 };
 
 document.addEventListener('input', (e) => {
@@ -801,15 +745,13 @@ document.addEventListener('change', (e) => {
   if (k === 'pyear' && el.value) { P.year = Math.min(2100, Math.max(2000, Number(el.value) || P.year)); renderView(); }
   if (k === 'pfrom' && el.value) { P.from = el.value; renderView(); }
   if (k === 'pto' && el.value) { P.to = el.value; renderView(); }
-  if (k === 'incType') { S.fInc.typeId = el.value; S.fInc.categoryId = ''; renderView(); }
-  if (k === 'incCat') { S.fInc.categoryId = el.value; refreshList(); }
+  if (k === 'incFile') { S.fInc.fileId = el.value; S.fInc.branchId = ''; renderView(); }
+  if (k === 'incBranch') { S.fInc.branchId = el.value; refreshList(); }
   if (k === 'incPer') { S.fInc.personId = el.value; refreshList(); }
-  if (k === 'expKind') { S.fExp.kind = el.value; refreshList(); }
-  if (k === 'expType') { S.fExp.typeId = el.value; refreshList(); }
-  if (k === 'expItem') { S.fExp.itemId = el.value; refreshList(); }
+  if (k === 'expFile') { S.fExp.fileId = el.value; S.fExp.branchId = ''; renderView(); }
+  if (k === 'expBranch') { S.fExp.branchId = el.value; refreshList(); }
   if (k === 'expPer') { S.fExp.personId = el.value; refreshList(); }
-  if (k === 'repType') { S.rep.typeId = el.value; S.rep.categoryId = ''; renderView(); }
-  if (k === 'repCat') { S.rep.categoryId = el.value; renderView(); }
+  if (k === 'repFile') { S.rep.fileId = el.value; renderView(); }
   if (k === 'repPer') { S.rep.personId = el.value; renderView(); }
   if (k === 'repSec') { S.rep.sec[el.dataset.v] = el.checked; renderView(); }
   if (k === 'splash') { S.data.settings.splash = el.checked; persist(); }
@@ -873,7 +815,8 @@ function runSplash() {
 // ============ start ============
 async function start() {
   const raw = await api.load();
-  const loaded = normalize(raw);
+  setLang(raw && raw.settings && raw.settings.lang);
+  const loaded = normalize(raw, t('generalFileName'));
   if (loaded) { S.data = loaded; if (raw && (raw.schema || 1) < loaded.schema) persist(); }
   S.version = await api.version();
   setLang(S.data.settings.lang);

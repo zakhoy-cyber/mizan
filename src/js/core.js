@@ -1,44 +1,80 @@
 // Data model, storage adapter and calculations. No DOM code here, so the
 // same file can be reused by a future phone version.
 //
-// Model (schema 2):
-//   types       income types                       {id, name, color}
-//   categories  categories inside one income type  {id, typeId, name}
-//   items       expense items, one shared list     {id, name}
-//   people      names for the "by" field           {id, name}
-//   incomes     {id, amount, typeId, categoryId?, personId?, date, details}
-//   expenses    {id, kind:'type'|'general', typeId?, itemId?, amount, personId?, date, details}
-// An expense of kind 'type' is charged to a whole income type; 'general' belongs to no type.
+// Model (schema 3): everything lives inside files.
+//   files     {id, kind:'income'|'expense', name, color}
+//             an income file holds income and the expenses spent for it;
+//             an expense file holds expenses that belong to no income.
+//   branches  {id, fileId, side:'income'|'expense', name}   subdivisions inside one file
+//   people    {id, name}                                    names for the "by" field
+//   incomes   {id, amount, fileId, branchId?, personId?, date, details}
+//   expenses  {id, amount, fileId, branchId?, personId?, date, details}
 
-export const SCHEMA = 2;
+export const SCHEMA = 3;
 export const COLORS = ['#2F55C8', '#0B8A6B', '#C8372D', '#E5A520', '#7A4FD0', '#0E7C86', '#D4577E', '#5A6B8C', '#A6591A', '#3F8F2F'];
 
 export function emptyData() {
   return {
     app: 'mizan', schema: SCHEMA,
     settings: { lang: 'ar', splash: true, pw: null, sound: true, volume: 0.5 },
-    types: [], categories: [], items: [], people: [], incomes: [], expenses: [],
+    files: [], branches: [], people: [], incomes: [], expenses: [],
   };
 }
 
-// Accepts saved data of any earlier schema and returns it in the current one, or null if it is not Mizan data.
-export function normalize(d) {
-  const base = emptyData();
-  if (!d || typeof d !== 'object' || d.app !== 'mizan') return null;
-  let out = { ...base, ...d, settings: { ...base.settings, ...(d.settings || {}) } };
-  if ((d.schema || 1) < 2) {
-    // Schema 1 had a single level called "categories": they become income types.
-    out.types = (Array.isArray(d.categories) ? d.categories : []).map((c) => ({ id: c.id, name: c.name, color: c.color }));
-    out.categories = [];
-    out.items = [];
-    out.incomes = (Array.isArray(d.incomes) ? d.incomes : []).map((x) => ({ ...x, typeId: x.categoryId || '', categoryId: '' }));
-    out.expenses = (Array.isArray(d.expenses) ? d.expenses : []).map((x) => {
+const arr = (x) => (Array.isArray(x) ? x : []);
+
+// Schema 1 (one level of "categories") -> schema 2 (types, categories, shared items).
+function to2(d) {
+  return {
+    ...d, schema: 2,
+    types: arr(d.categories).map((c) => ({ id: c.id, name: c.name, color: c.color })),
+    categories: [], items: [],
+    incomes: arr(d.incomes).map((x) => ({ ...x, typeId: x.categoryId || '', categoryId: '' })),
+    expenses: arr(d.expenses).map((x) => {
       const { incomeId, categoryId, ...rest } = x;
       return { ...rest, kind: x.kind === 'private' ? 'general' : 'type', typeId: x.kind === 'private' ? '' : (categoryId || ''), itemId: '' };
-    });
-  }
-  out.schema = SCHEMA;
-  for (const k of ['types', 'categories', 'items', 'people', 'incomes', 'expenses']) if (!Array.isArray(out[k])) out[k] = [];
+    }),
+  };
+}
+
+// Schema 2 -> schema 3: each type becomes an income file, its categories become income branches,
+// each shared item becomes an expense branch inside every file it was used in, and general
+// expenses move into one expense file named `generalName`.
+function to3(d, generalName) {
+  const files = arr(d.types).map((tp) => ({ id: tp.id, kind: 'income', name: tp.name, color: tp.color }));
+  const branches = arr(d.categories).map((c) => ({ id: c.id, fileId: c.typeId, side: 'income', name: c.name }));
+  const itemName = Object.fromEntries(arr(d.items).map((i) => [i.id, i.name]));
+  let generalId = '';
+  const made = {};
+  const expBranch = (fileId, itemId) => {
+    if (!itemId || !itemName[itemId]) return '';
+    const k = fileId + '|' + itemId;
+    if (!made[k]) { made[k] = 'b' + uid(); branches.push({ id: made[k], fileId, side: 'expense', name: itemName[itemId] }); }
+    return made[k];
+  };
+  const expenses = arr(d.expenses).map((x) => {
+    const { kind, typeId, itemId, ...rest } = x;
+    let fileId = kind === 'general' ? '' : (typeId || '');
+    if (!fileId) {
+      if (!generalId) { generalId = 'f' + uid(); files.push({ id: generalId, kind: 'expense', name: generalName, color: '#5A6B8C' }); }
+      fileId = generalId;
+    }
+    return { ...rest, fileId, branchId: expBranch(fileId, itemId) };
+  });
+  const incomes = arr(d.incomes).map((x) => { const { typeId, categoryId, ...rest } = x; return { ...rest, fileId: typeId || '', branchId: categoryId || '' }; });
+  const { types, categories, items, ...rest } = d;
+  return { ...rest, schema: 3, files, branches, incomes, expenses };
+}
+
+// Accepts saved data of any earlier schema and returns it in the current one, or null if it is not Mizan data.
+export function normalize(d, generalName = 'General expenses') {
+  const base = emptyData();
+  if (!d || typeof d !== 'object' || d.app !== 'mizan') return null;
+  let x = d;
+  if ((x.schema || 1) < 2) x = to2(x);
+  if (x.schema < 3) x = to3(x, generalName);
+  const out = { ...base, ...x, schema: SCHEMA, settings: { ...base.settings, ...(d.settings || {}) } };
+  for (const k of ['files', 'branches', 'people', 'incomes', 'expenses']) out[k] = arr(out[k]);
   return out;
 }
 
@@ -99,66 +135,50 @@ export function parseAmount(s) {
 
 // ---------- queries ----------
 const byNewest = (a, b) => (b.date + (b.createdAt || '')).localeCompare(a.date + (a.createdAt || ''));
+const match = (x, range, f, q) => inRange(x.date, range)
+  && (!f.fileId || x.fileId === f.fileId)
+  && (!f.branchId || x.branchId === f.branchId)
+  && (!f.personId || x.personId === f.personId)
+  && (!q || (x.details || '').toLowerCase().includes(q));
 
+// Filter: {fileId, branchId, personId, q}
 export function filterIncomes(data, range, f = {}) {
   const q = (f.q || '').trim().toLowerCase();
-  return data.incomes.filter((x) => inRange(x.date, range)
-    && (!f.typeId || x.typeId === f.typeId)
-    && (!f.categoryId || x.categoryId === f.categoryId)
-    && (!f.personId || x.personId === f.personId)
-    && (!q || (x.details || '').toLowerCase().includes(q))).sort(byNewest);
+  return data.incomes.filter((x) => match(x, range, f, q)).sort(byNewest);
 }
-
 export function filterExpenses(data, range, f = {}) {
   const q = (f.q || '').trim().toLowerCase();
-  return data.expenses.filter((x) => inRange(x.date, range)
-    && (!f.kind || x.kind === f.kind)
-    && (!f.typeId || (x.kind === 'type' && x.typeId === f.typeId))
-    && (!f.itemId || x.itemId === f.itemId)
-    && (!f.personId || x.personId === f.personId)
-    && (!q || (x.details || '').toLowerCase().includes(q))).sort(byNewest);
+  return data.expenses.filter((x) => match(x, range, f, q)).sort(byNewest);
 }
 
-const sum = (arr) => arr.reduce((s, x) => s + (x.amount || 0), 0);
+const sum = (list) => list.reduce((s, x) => s + (x.amount || 0), 0);
 
-// Full summary for a period. Optional filter: {typeId, categoryId, personId}.
-// - With a type chosen, general expenses are left out (they belong to no type).
-// - With a category chosen, all expenses are left out (expenses belong to the whole type).
+// Full summary for a period. Optional filter: {fileId, personId}.
+//   remaining of an income file = its income - its expenses
+//   final net = remaining of all income files - total of all expense files
 export function summarize(data, range, f = {}) {
-  const incomes = filterIncomes(data, range, f);
-  const expenses = f.categoryId ? [] : filterExpenses(data, range, { typeId: f.typeId, personId: f.personId });
-  const typeExp = expenses.filter((x) => x.kind === 'type');
-  const genExp = expenses.filter((x) => x.kind === 'general');
-  const itemName = (id) => (data.items.find((i) => i.id === id) || {}).name || null;
+  const incomes = filterIncomes(data, range, { fileId: f.fileId, personId: f.personId });
+  const expenses = filterExpenses(data, range, { fileId: f.fileId, personId: f.personId });
+  const kindOf = Object.fromEntries(data.files.map((x) => [x.id, x.kind]));
 
-  const groupItems = (list) => {
-    const m = new Map();
-    for (const x of list) {
-      const k = itemName(x.itemId) ? x.itemId : '';
-      const g = m.get(k) || { id: k, name: itemName(k), amount: 0, n: 0 };
-      g.amount += x.amount; g.n += 1; m.set(k, g);
-    }
-    return [...m.values()].sort((a, b) => b.amount - a.amount);
+  // Groups entries by branch; entries without a (known) branch are gathered in one row with name null.
+  const group = (list, fileId, side) => {
+    const own = data.branches.filter((b) => b.fileId === fileId && b.side === side);
+    const ids = new Set(own.map((b) => b.id));
+    const rows = own.map((b) => { const l = list.filter((x) => x.branchId === b.id); return { id: b.id, name: b.name, amount: sum(l), n: l.length }; });
+    const rest = list.filter((x) => !ids.has(x.branchId));
+    if (rest.length) rows.push({ id: '', name: null, amount: sum(rest), n: rest.length });
+    return rows;
   };
 
-  const byType = data.types.filter((tp) => !f.typeId || tp.id === f.typeId).map((tp) => {
-    const inc = incomes.filter((x) => x.typeId === tp.id);
-    const exp = typeExp.filter((x) => x.typeId === tp.id);
-    const known = new Set();
-    const cats = data.categories.filter((c) => c.typeId === tp.id && (!f.categoryId || c.id === f.categoryId)).map((c) => {
-      known.add(c.id);
-      const l = inc.filter((x) => x.categoryId === c.id);
-      return { id: c.id, name: c.name, income: sum(l), n: l.length };
-    });
-    const rest = inc.filter((x) => !known.has(x.categoryId));
-    if (rest.length) cats.push({ id: '', name: null, income: sum(rest), n: rest.length });
+  const byFile = data.files.filter((fl) => !f.fileId || fl.id === f.fileId).map((fl) => {
+    const inc = incomes.filter((x) => x.fileId === fl.id);
+    const exp = expenses.filter((x) => x.fileId === fl.id);
     const income = sum(inc), expense = sum(exp);
-    return { id: tp.id, name: tp.name, color: tp.color, income, expense, net: income - expense, nInc: inc.length, nExp: exp.length, cats, items: groupItems(exp) };
-  });
-
-  const byItem = groupItems(expenses).map((g) => {
-    const own = expenses.filter((x) => (itemName(x.itemId) ? x.itemId : '') === g.id);
-    return { ...g, type: sum(own.filter((x) => x.kind === 'type')), general: sum(own.filter((x) => x.kind === 'general')) };
+    return {
+      id: fl.id, kind: fl.kind, name: fl.name, color: fl.color, income, expense, net: income - expense, nInc: inc.length, nExp: exp.length,
+      incBranches: fl.kind === 'income' ? group(inc, fl.id, 'income') : [], expBranches: group(exp, fl.id, 'expense'),
+    };
   });
 
   const byPerson = data.people.filter((p) => !f.personId || p.id === f.personId).map((p) => {
@@ -167,12 +187,15 @@ export function summarize(data, range, f = {}) {
     return { id: p.id, name: p.name, income: sum(inc), expense: sum(exp), nInc: inc.length, nExp: exp.length };
   });
 
-  const totalIncome = sum(incomes), typeExpenses = sum(typeExp), generalExpenses = sum(genExp);
+  const fileExp = expenses.filter((x) => kindOf[x.fileId] !== 'expense');
+  const otherExp = expenses.filter((x) => kindOf[x.fileId] === 'expense');
+  const totalIncome = sum(incomes), fileExpenses = sum(fileExp), otherExpenses = sum(otherExp);
   return {
-    incomes, expenses, typeExp, genExp, byType, byItem, byPerson, generalItems: groupItems(genExp),
-    totalIncome, typeExpenses, generalExpenses,
-    totalExpenses: typeExpenses + generalExpenses,
-    net: totalIncome - typeExpenses - generalExpenses,
+    incomes, expenses, byFile, byPerson, nFileExp: fileExp.length, nOtherExp: otherExp.length,
+    incomeFiles: byFile.filter((r) => r.kind === 'income'), expenseFiles: byFile.filter((r) => r.kind === 'expense'),
+    totalIncome, fileExpenses, otherExpenses,
+    totalExpenses: fileExpenses + otherExpenses,
+    net: totalIncome - fileExpenses - otherExpenses,
   };
 }
 
