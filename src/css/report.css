@@ -78,3 +78,11 @@
 @media print {
   .rpt { font-size: 11.5px; }
 }
+
+/* 1.0.2: types with their categories and items */
+.rpt .muted { color: #9AA3BF; }
+.rpt-note { display: flex; align-items: center; gap: 6px; margin: 8px 0 0; font-size: 11px; color: #8A5A00; background: #FFF4D9; border-radius: 8px; padding: 5px 10px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.rpt-tree tbody tr.tr-type td { background: #EEF2FC; font-weight: 700; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.rpt-tree tbody tr.tr-sub td { background: #fff; color: #3A466E; font-size: 11.5px; padding-block: 4px; }
+.rpt-tree tbody tr.tr-sub td:first-child { padding-inline-start: 28px; }
+.rpt-tree tr.tr-sub .num { font-weight: 500; }
